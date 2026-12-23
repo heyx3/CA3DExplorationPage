@@ -77,15 +77,22 @@ void CASession::WorkLoop_WorkerThread()
         nUpdatesToRun = std::min(nUpdatesToRun, NMaxSimTicksPerIteration);
         if (nUpdatesToRun > 0)
             workerThread_RenderProgress = UpdateProgressFraction;
+        bool hasUpdates = false;
         for (int i = 0; i < nUpdatesToRun && !workerThread_KillSignal; ++i)
-            sim->Tick();
+            hasUpdates |= sim->Tick();
 
         //Render the grid.
         while (!workerThread_KillSignal && workerThread_HasRender)
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        if (!workerThread_KillSignal)
+        if (!workerThread_KillSignal && hasUpdates)
+        {
             ExecuteRender_AnyThread();
-        workerThread_HasRender = true;
+            workerThread_HasRender = true;
+        }
+        else
+        {
+            workerThread_RenderProgress = 1.0f;
+        }
     }
 
     assert(!workerThread_KillCompleteSignal);
@@ -227,10 +234,10 @@ void App::EndFrame()
 
 State::State(App& _app)
     : appContext(_app),
-      caManager(glm::ivec2(1024, 1024), std::make_unique<LayeredMoore::Simulator>(
+      caManager(glm::ivec2(512, 512), std::make_unique<LayeredMoore::Simulator>(
                   LayeredMoore::Generator{ },
                   glm::ivec3(16, 16, 16),
-                  0x243242342, 0.3f
+                  0x24abc3242342, 0.3f
       ))
 {
 }

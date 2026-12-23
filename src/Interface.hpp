@@ -63,6 +63,7 @@ namespace CALevelGen
             TextureRGBA8 pixelsGPU;
             std::unique_ptr<Grid3DSimulator> sim;
 
+            //TODO: Keep thread interop data in a struct behind a read-write lock; don't upload pixels if nothing changed yet
             std::thread workerThread;
             std::atomic<bool> workerThread_KillSignal, workerThread_KillCompleteSignal,
                               workerThread_HasRender;

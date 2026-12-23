@@ -322,7 +322,7 @@ bool Simulator::Tick()
 
     CaState.Update();
     for (int layerI = 0; layerI < nLayers; ++layerI)
-        xt::view(LayerSpacetimeStates[layerI], xt::all(), xt::all(), layerI) = CaState.LayerStates[layerI];
+        xt::view(LayerSpacetimeStates[layerI], xt::all(), xt::all(), NextTimeIdx) = CaState.LayerStates[layerI];
 
     NextTimeIdx += 1;
     return true;

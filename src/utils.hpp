@@ -219,10 +219,9 @@ namespace CALevelGen
             cellEntryAxis = lastMoveAxis;
             currentPos = rayStart + (currentT * rayDir);
 
-            //Coords along the face-hit axis are snapped; coords along the other two are calculated.
+            //Be mindful of floating-point error when getting the cell for this starting position.
             currentCell = static_cast<glm::ivec3>(currentPos);
-            int snapAxis = gridFaceHits[0];
-            currentCell[snapAxis] = (cellMoveDir[snapAxis] > 0 ? 0 : gridResolution[snapAxis] - 1);
+            currentCell[lastMoveAxis] = (cellMoveBools[lastMoveAxis]==1) ? 0 : gridResolution[lastMoveAxis] - 1;
             currentCell = glm::clamp(currentCell, glm::ivec3(0, 0, 0), gridResolution - 1);
         }
 
@@ -243,7 +242,7 @@ namespace CALevelGen
             lastMoveAxis = 0;
             if (cellTransitionTimes.y < cellTransitionTimes.x)
                 lastMoveAxis = 1;
-            if (cellTransitionTimes[lastMoveAxis] < cellTransitionTimes.z)
+            if (cellTransitionTimes.z < cellTransitionTimes[lastMoveAxis])
                 lastMoveAxis = 2;
 
             //Move.
@@ -252,6 +251,7 @@ namespace CALevelGen
             currentPos = rayStart + (rayDir * currentT);
             cellEntryAxis = lastMoveAxis;
 
+            //Compute when the next boundary is crossed along this axis.
             cellTransitionTimes[lastMoveAxis] = rayInvDir[lastMoveAxis] * (
                 static_cast<float>(currentCell[lastMoveAxis])
                 + cellMoveBools[lastMoveAxis]
