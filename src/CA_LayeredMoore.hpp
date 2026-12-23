@@ -6,6 +6,7 @@
 #include <utility>
 #include <cassert>
 #include <vector>
+#include <memory>
 #include <optional>
 #include <string>
 #include <algorithm>
@@ -162,9 +163,12 @@ namespace CALevelGen
         //   references to grid data should not live past an Update() call.
         struct State
         {
+            //The sanitized generator settings (guaranteed to be valid).
+            //
             //NOTE: You could technically change small generator parameters during a run and be fine,
             //        but you're not supposed to.
             Generator GeneratorInfo;
+
             int NTicks = 0;
 
             std::vector<xt::xtensor<bool, 2>> LayerStates, LayerStatesBuffers;
@@ -180,12 +184,82 @@ namespace CALevelGen
             //   then any problems with the input parameters can be appended to it.
             State(const Generator& generator, int sizeX, int sizeY,
                   uint64_t seed, float startingDensity,
-                  std::string* outWarning);
+                  std::string* outWarning = nullptr);
 
             //Advances the simulation forward one step.
             //Invalidates any references to the state grids!
             void Update();
         };
+
+
+        //Base class for different ways of shading the output.
+        //
+        //Child classes should always take `const Simulator&` as their first parameter.
+        //
+        //Note that the reason this is owned by Simulator, instead of being part of its inheritance tree,
+        //  is so that color schemes can be swapped out dynamically.
+        class ColorScheme
+        {
+        public:
+
+            const struct Simulator& Owner;
+            ColorScheme(const Simulator& owner) : Owner(owner) { }
+
+            virtual ~ColorScheme() = default;
+
+
+            //Child classes should use this to monitor for changes to the sim
+            //   that invalidate the current settings.
+            virtual void Refresh() {}
+
+            virtual glm::vec3 GetColor(const glm::ivec3& cellIdx) const = 0;
+        };
+
+        class Simulator : public Grid3DSimulator
+        {
+        public:
+
+            State CaState;
+            std::vector<xt::xtensor<bool, 3>> LayerSpacetimeStates;
+            std::unique_ptr<ColorScheme> Coloring;
+
+            bool Looping;
+            int NextTimeIdx;
+
+            Simulator(const Generator& generator, const glm::ivec3& resolution,
+                      uint64_t seed, float startingDensity,
+                      std::string* outWarning = nullptr);
+            virtual glm::vec3 GetColorOfOpaqueCell(const glm::ivec3& idx) const override;
+            virtual bool Tick() override;
+
+            //Constructs a new color scheme in-place, with the given arguments.
+            template<typename TScheme, typename... Args>
+                requires (std::is_assignable_v<ColorScheme*&, TScheme*>)
+            void ChangeColorScheme(Args&&... args)
+            {
+                Coloring = std::make_unique<TScheme>(*this, std::forward<Args>(args)...);
+            }
+
+            virtual const xt::xtensor<bool, 3>& GetGridOpacity() const override
+            {
+                return LayerSpacetimeStates.back();
+            }
+        };
+
+
+        class ColorScheme_ByParentStates : public ColorScheme
+        {
+        public:
+
+            std::vector<glm::vec3> PrecomputedValues;
+            uint64_t Seed;
+
+            ColorScheme_ByParentStates(const Simulator& owner, uint64_t seed) : ColorScheme(owner) { Refresh(); }
+
+            virtual void Refresh() override;
+            virtual glm::vec3 GetColor(const glm::ivec3& cellIdx) const override;
+        };
+        //TODO: More color schemes
 
         //TODO: Binary "moore families" file and format
     }

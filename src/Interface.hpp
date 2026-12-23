@@ -8,7 +8,10 @@
 #include <string>
 #include <iostream>
 #include <thread>
+#include <mutex>
+#include <shared_mutex>
 #include <chrono>
+#include <atomic>
 
 #include <glm/vec4.hpp>
 
@@ -29,60 +32,47 @@ namespace CALevelGen
     //The core app logic, within a Dear ImGUI + OpenGL + SDL context.
     namespace Interface
     {
-        //A managed OpenGL texture displaying some kind of voxel output.
-        class RenderedGrid3D : public TextureRGBA8
+        //An OpenGL texture, displaying an ongoing CA generation which runs on a worker thread.
+        class CASession
         {
         public:
+
+            //If simulation (or especially rendering) gets too slow,
+            //   the queue of ticks to run can grow larger each frame!
+            //This is a hard cap on how many ticks actually run in a single go-around --
+            //   the rest of the ticks are dropped.
+            int NMaxSimTicksPerIteration = 50;
+
             Rendering::Settings RenderSettings;
             Rendering::Viewport RenderView;
+            const auto& GetTexture() const { return pixelsGPU; }
 
-            xt::xtensor<bool, 3> GridState;
+            CASession(const glm::ivec2& viewResolution, std::unique_ptr<Grid3DSimulator>&& _sim);
+            ~CASession();
 
-            using ColorScheme_t = std::function<glm::vec3(glm::ivec3)>;
-            virtual ColorScheme_t GetColorScheme() const
-            {
-                return [](const glm::ivec3&) { return glm::vec3(1.0f, 1.0f, 0.4f);  };
-            }
+            //Updates this session and enqueues the given number of simulation ticks.
+            void Update(int nLogicTicks);
 
-            RenderedGrid3D(const glm::ivec3& gridSize, const glm::ivec2& renderSize);
-            virtual void UpdateGrid(int nTicks) = 0;
-
-            void UpdateRender();
-        };
-
-        //A managed OpenGL texture driven by a Layered Moore cellular automata.
-        class RenderedLayeredMoore : public RenderedGrid3D
-        {
-        public:
-
-            RenderedLayeredMoore(const glm::ivec3& gridSize, const glm::ivec2& renderSize,
-                                 uint64_t seed, uint64_t colorSeed,
-                                 float startingDensity,
-                                 const LayeredMoore::Generator* generator = nullptr);
-
-            virtual ColorScheme_t GetColorScheme() const override;
-            virtual void UpdateGrid(int nTicks) override;
-
-            const auto& GetState() const { return state; }
-
-            auto GetNHues() const { return hues.size(); }
-            const auto& GetHue(size_t i) const { return hues[i]; }
-            auto& GetHue(size_t i) { return hues[i]; }
+            //Draws the current render, with an overlaid progress bar for the next frame.
+            void GuiDrawImage(float scale) const;
 
         private:
+            xt::xtensor<glm::u8vec4, 2> pixelsCPU;
+            std::shared_mutex pixelsCPUMutex;
 
-            LayeredMoore::State state;
-            //For each parent, stores the state over a set time period.
-            //The innermost state is stored in the inherited field 'GridState'.
-            std::vector<xt::xtensor<bool, 3>> parentStateSpacetime;
-            int nextTimeIdx;
+            TextureRGBA8 pixelsGPU;
+            std::unique_ptr<Grid3DSimulator> sim;
 
-            //For each possible parent state influencing the innermost layer,
-            //   this stores a corresponding render color.
-            //The number of entries should be 2^(N-1) where N is the number of layers.
-            std::vector<glm::vec3> hues;
+            std::thread workerThread;
+            std::atomic<bool> workerThread_KillSignal, workerThread_KillCompleteSignal,
+                              workerThread_HasRender;
+            std::atomic<int> workerThread_TicksLeft;
+            std::atomic<float> workerThread_RenderProgress;
+
+            void WorkLoop_WorkerThread();
+            void ExecuteRender_AnyThread(bool justClearIt = false);
+            void UpdateTexture_MainThread();
         };
-
 
         //Top-level management of libraries (SDL, OpenGL, Dear ImGUI) using RAII.
         class App
@@ -107,32 +97,24 @@ namespace CALevelGen
         {
         public:
             App& appContext;
-
-            LayeredMoore::Generator gen;
-            LayeredMoore::State state;
+            CASession caManager;
 
             float elapsedSeconds = 0,
                   timeOfLastIteration = -1,
                   currentAvgFPS = -1,
-                  genIterRate = 10;
+                  genIterRate = 5;
             uint32_t seed = 0x4556a046;
 
-            std::vector<glm::u8vec4> rgbaBuffer;
-            TextureRGBA8 rgbaTex;
 
             std::string warningMsg;
 
 
-            State(App& app, int initialStateSizeX, int initialStateSizeY);
+            State(App& app);
             ~State();
 
             //Updates app logic and issues Dear ImGUI commands.
             //Returns whether the app should keep running.
             bool Tick(float deltaSeconds);
-
-        private:
-            void IterateSim();
-            void ResizeGenerator(int newSizeX, int newSizeY);
         };
     }
 }

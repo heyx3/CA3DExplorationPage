@@ -120,7 +120,8 @@ MarkAsSystemHeaders(glm-header-only)
 #   (GLM can only fake member-style v.xy with a nonstandard anonymous-union extension,
 #   which it turns on for MSVC but not for Emscripten's Clang.)
 #   XYZW_ONLY drops rgba/stpq and SIMD, and is what makes GLM use the function form everywhere.
-target_compile_definitions(glm-header-only INTERFACE GLM_FORCE_SWIZZLE GLM_FORCE_XYZW_ONLY)
+target_compile_definitions(glm-header-only INTERFACE GLM_FORCE_SWIZZLE)
+target_compile_definitions(glm-header-only INTERFACE GLM_ENABLE_EXPERIMENTAL)
 MarkAsSystemHeaders(xtl)
 MarkAsSystemHeaders(xtensor)
 MarkAsSystemHeaders(dearimgui)

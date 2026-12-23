@@ -85,7 +85,7 @@ namespace CALevelGen
 
         //Displays the texture as an ImGUI widget.
         //By default it draws at its own pixel size; 'scale' enlarges it.
-        void DrawInImGui(float scale = 1.0f) const
+        virtual void DrawInImGui(float scale = 1.0f) const
         {
             ImGui::Image(ImGuiTexture(), ImVec2(width * scale, height * scale));
         }

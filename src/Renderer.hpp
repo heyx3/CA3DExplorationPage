@@ -81,16 +81,21 @@ namespace CALevelGen
             }
         };
 
+        //TODO: Set up a more efficient format for DDA (likely, uint64 packing 4x4x4 voxels into one) and add it to 'Grid3DSimulator' as a field
+
         //Given a grid of "solid" bools, a parallel grid of diffuse colors,
         //   and a set of render settings, generates an isometric CPU render of the given grid.
         //
         //The vertical axis will be Z.
         //
-        //THe signature for 'gridColor' is (glm::ivec3) -> glm::vec3.
-        template<typename TGridBits, typename TGridColorFn, typename TOutputXtensorRgbaU8>
+        //The signature for 'gridColor' is (glm::ivec3) -> glm::vec3.
+        //
+        //The signature for 'monitorProgress' is (float) -> void, and will be given exactly 1.0f at the end of the loop.
+        template<typename TGridBits, typename TGridColorFn, typename TOutputXtensorRgbaU8, typename TProgressFn = NoOp>
         void TraceGridIsometric(const Viewport& view, const Settings& settings,
                                 const TGridBits& gridBits, TGridColorFn&& gridColor,
-                                TOutputXtensorRgbaU8& outRenderRgbaU8)
+                                TOutputXtensorRgbaU8& outRenderRgbaU8,
+                                TProgressFn&& monitorProgress = { })
         {
             using namespace glm;
 
@@ -185,12 +190,14 @@ namespace CALevelGen
 
             glm::mat4 worldToPixelAndDepth = normToPixel * viewToNorm * worldToView,
                       pixelAndDepthToWorld = glm::inverse(worldToPixelAndDepth);
-            float rayStartViewDepth = std::ranges::min(projectWorldCorners(camBasis.Forward));
-            rayStartViewDepth -= 1; //Prevent any chance of starting inside the grid
+            float rayStartViewDepth = std::ranges::min(projectWorldCorners(-camBasis.Forward));
+            rayStartViewDepth += 1; //Prevent any chance of starting inside the grid
             double aaSampleWeight = 1.0 / ((settings.AntiAliasing + 1) * (settings.AntiAliasing + 1));
             for (uint32_t y = 0; y < resolution[1]; ++y)
                 for (uint32_t x = 0; x < resolution[0]; ++x)
                 {
+                    monitorProgress((x + (resolution[0] * y)) / static_cast<float>(resolution[0] * resolution[1]));
+
                     glm::dvec4 aaSum(0);
                     for (uint32_t aaY = 0; aaY < settings.AntiAliasing + 1; ++aaY)
                         for (uint32_t aaX = 0; aaX < settings.AntiAliasing + 1; ++aaX)
@@ -205,6 +212,7 @@ namespace CALevelGen
 
                             //Execute the march.
                             std::optional<glm::ivec3> hitCell;
+                            bool missedGrid = false;
                             glm::vec3 hitPos;
                             int hitAxis = -1;
                             RunDDA(
@@ -220,7 +228,7 @@ namespace CALevelGen
                                     }
                                     return true;
                                 },
-                                [&](bool missedGridEntirely) { }
+                                [&](bool missedGridEntirely) { missedGrid = missedGridEntirely; }
                             );
 
                             if (hitCell.has_value())
@@ -280,12 +288,13 @@ namespace CALevelGen
                     glm::dvec4 finalLinearColor = aaSum * aaSampleWeight;
                     finalLinearColor.xyz() = glm::pow(finalLinearColor.xyz(), glm::dvec3(1.0 / settings.Gamma));
 
-                    outRenderRgbaU8(x, y) = static_cast<glm::u8vec4>(glm::clamp(
+                    outRenderRgbaU8(resolution[1] - 1 - y, x) = static_cast<glm::u8vec4>(glm::clamp(
                         finalLinearColor * 255.0,
                         glm::dvec4(0),
                         glm::dvec4(255)
                     ));
                 }
+            monitorProgress(1.0f);
         }
     }
 }

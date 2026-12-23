@@ -18,11 +18,21 @@
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/geometric.hpp>
 
+#include <xtensor/containers/xtensor.hpp>
+
 #include <pcg_random.hpp>
 
 
 namespace CALevelGen
 {
+    static constexpr bool IsEmscripten =
+        #ifdef __EMSCRIPTEN__
+            true
+        #else
+            false
+        #endif
+    ;
+
     //Invokes your lambda on destruction.
     template<typename F>
     struct ScopeCleanup
@@ -31,13 +41,12 @@ namespace CALevelGen
         ~ScopeCleanup() { toDo(); }
     };
 
-    static constexpr bool IsEmscripten =
-        #ifdef __EMSCRIPTEN__
-            true
-        #else
-            false
-        #endif
-    ;
+    //A functor which takes any arguments and does nothing.
+    struct NoOp
+    {
+        template<typename... Args>
+        void operator()(Args&&... args) const noexcept { }
+    };
 
 
     //Precomputes an efficient transformation from a "source" pixel index range to a "destination",
@@ -188,7 +197,7 @@ namespace CALevelGen
             return;
         }
 
-        //Figure our our path through the grid cells.
+        //Figure out our path through the grid cells.
         glm::ivec3 cellMoveDir = glm::sign(rayDir),
                    cellMoveBools = glm::max(cellMoveDir, 0);
         int lastMoveAxis;
@@ -254,6 +263,22 @@ namespace CALevelGen
     }
 
 
+    //Generalized interface for updating and coloring a CA-based simulation.
+    class Grid3DSimulator
+    {
+    public:
+        virtual ~Grid3DSimulator() = default;
+
+        virtual const xt::xtensor<bool, 3>& GetGridOpacity() const = 0;
+
+        //Returns whether anything actually changed (i.e. whether re-rendering is needed).
+        virtual bool Tick() = 0;
+        virtual glm::vec3 GetColorOfOpaqueCell(const glm::ivec3& idx) const { return glm::vec3(0.5, 0.5, 0.3); }
+    };
+
+
+    #pragma region Rng helpers
+
     //splitmix64's finalizer; a good way to hash an integer.
     inline uint64_t HashU64(uint64_t z)
     {
@@ -301,4 +326,6 @@ namespace CALevelGen
         //PCG's best bits are the upper ones, and we mainly use PCG in this project, so take those.
         return static_cast<float>(rng() >> 8) * 0x1p-24f;
     }
+
+    #pragma endregion
 }

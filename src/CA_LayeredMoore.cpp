@@ -1,6 +1,7 @@
 #include "CA_LayeredMoore.hpp"
 
 #include <glm/glm.hpp>
+#include <glm/gtx/color_space.hpp>
 #include <xtensor/containers/xtensor.hpp>
 #include <xtensor/generators/xbuilder.hpp>
 #include <xtensor/core/xmath.hpp>
@@ -121,10 +122,10 @@ State::State(const Generator& generator, int sizeX, int sizeY,
                 layerSizeY = std::max(layerSizeY, 1);
             }
 
-            LayerParentCoordsBuffer.push_back({
-                NearestCoordMapper{ sizeX, layerSizeX },
-                NearestCoordMapper{ sizeY, layerSizeY }
-            });
+            LayerParentCoordsBuffer.push_back(std::to_array({
+                NearestCoordMapper{ uint32_t(sizeX), uint32_t(layerSizeX) },
+                NearestCoordMapper{ uint32_t(sizeY), uint32_t(layerSizeY) }
+            }));
         }
     }
     std::reverse(LayerStates.begin(), LayerStates.end());
@@ -132,7 +133,6 @@ State::State(const Generator& generator, int sizeX, int sizeY,
 
     //Set up tick buffers.
     LayerStatesBuffers = LayerStates;
-    LayerParentCoordsBuffer.reserve(GeneratorInfo.NLayers - 1);
 
     //Cache the update behavior at each layer.
     LayerUpdatesSpacingAndOffset.resize(GeneratorInfo.NLayers);
@@ -286,4 +286,77 @@ void State::Update()
     }
 
     NTicks += 1;
+}
+
+
+Simulator::Simulator(const Generator& generator, const glm::ivec3& resolution,
+                     uint64_t seed, float startingDensity,
+                     std::string* outWarning)
+    : CaState(generator, resolution.x, resolution.y, seed, startingDensity, outWarning),
+      Looping(false),
+      NextTimeIdx(0)
+{
+    for (int layerI = 0; layerI < CaState.GeneratorInfo.NLayers; ++layerI)
+    {
+        LayerSpacetimeStates.emplace_back(std::array<size_t, 3>{{
+            CaState.LayerStates[layerI].shape()[0],
+            CaState.LayerStates[layerI].shape()[1],
+            static_cast<size_t>(resolution.z)
+        }}, false);
+    }
+}
+glm::vec3 Simulator::GetColorOfOpaqueCell(const glm::ivec3& idx) const
+{
+    if (Coloring)
+        return Coloring->GetColor(idx);
+    else
+        return glm::vec3(0.8, 0.5, 0.2);
+}
+bool Simulator::Tick()
+{
+    int nLayers = static_cast<int>(LayerSpacetimeStates.size()),
+        nSlices = static_cast<int>(LayerSpacetimeStates.back().shape()[2]);
+    if (!Looping && NextTimeIdx >= nSlices)
+        return false;
+    NextTimeIdx %= nSlices;
+
+    CaState.Update();
+    for (int layerI = 0; layerI < nLayers; ++layerI)
+        xt::view(LayerSpacetimeStates[layerI], xt::all(), xt::all(), layerI) = CaState.LayerStates[layerI];
+
+    NextTimeIdx += 1;
+    return true;
+}
+
+void ColorScheme_ByParentStates::Refresh()
+{
+    ColorScheme::Refresh();
+
+    auto nExpectedColors = size_t(1) << static_cast<size_t>(Owner.CaState.GeneratorInfo.NLayers - 1);
+
+    if (PrecomputedValues.size() > nExpectedColors)
+        PrecomputedValues.erase(PrecomputedValues.begin() + nExpectedColors, PrecomputedValues.end());
+
+    while (PrecomputedValues.size() < nExpectedColors)
+    {
+        auto rng = SeedRng(Seed, PrecomputedValues.size());
+        PrecomputedValues.push_back(glm::rgbColor(glm::vec3(
+            Rng32Float01(rng) * 360,
+            glm::mix(0.3f, 0.85f, Rng32Float01(rng)),
+            glm::mix(0.5f, 0.9f, Rng32Float01(rng))
+        )));
+    }
+}
+glm::vec3 ColorScheme_ByParentStates::GetColor(const glm::ivec3& cellIdx) const
+{
+    auto parentStateIdx = Owner.CaState.GeneratorInfo.PackParentStates(
+        Owner.CaState.GeneratorInfo.NLayers - 1,
+        [&](int parentI) -> bool
+        {
+            int pX = Owner.CaState.LayerParentCoordsBuffer[parentI][0](cellIdx.x),
+                pY = Owner.CaState.LayerParentCoordsBuffer[parentI][1](cellIdx.y);
+            return Owner.LayerSpacetimeStates[parentI](pX, pY, cellIdx.z);
+        }
+    );
+    return PrecomputedValues[parentStateIdx];
 }

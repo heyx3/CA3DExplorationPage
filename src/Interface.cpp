@@ -3,6 +3,8 @@
 #include "utils.hpp"
 #include "Renderer.hpp"
 
+#include <functional>
+#include <glm/glm.hpp>
 #include <glm/gtx/color_space.hpp>
 #include <imgui.h>
 #include <imgui_impl_sdl2.h>
@@ -12,75 +14,126 @@ using namespace CALevelGen;
 using namespace CALevelGen::Interface;
 
 
-RenderedGrid3D::RenderedGrid3D(const glm::ivec3& gridSize, const glm::ivec2& renderSize)
-    : TextureRGBA8(renderSize.x, renderSize.y, false),
-      GridState(std::array<size_t, 3>{ size_t(gridSize.x), size_t(gridSize.y), size_t(gridSize.z) })
+namespace
 {
-    GridState.fill(false);
-    UpdateRender(); //Calls the virtual 'GetColorScheme()', but that's fine -- it's just an initial fill.
+    //The percentage of the CASession progress bar that's dedicated to sim update logic,
+    //  as opposed to render logic.
+    const float UpdateProgressFraction = 0.1f;
 }
 
-void RenderedGrid3D::UpdateRender()
+CASession::CASession(const glm::ivec2& viewResolution, std::unique_ptr<Grid3DSimulator>&& _sim)
+    : pixelsCPU(std::array{ static_cast<size_t>(viewResolution.x), static_cast<size_t>(viewResolution.y) },
+                glm::u8vec4(100, 100, 100, 255)),
+      pixelsGPU(viewResolution.x, viewResolution.y, true, pixelsCPU),
+      sim(std::move(_sim)),
+      workerThread_KillSignal(false),
+      workerThread_KillCompleteSignal(false),
+      workerThread_HasRender(false),
+      workerThread_TicksLeft(0),
+      workerThread_RenderProgress(1.0f)
 {
-    thread_local xt::xtensor<glm::u8vec4, 2> _pixels;
-    auto& pixels = _pixels; //Pay thread_local cost only once
-    pixels.resize(std::array{ Width(), Height() }, true);
-
-    TraceGridIsometric(RenderView, RenderSettings, GridState, GetColorScheme(), pixels);
-    Update(pixels);
+    ExecuteRender_AnyThread(true);
+    UpdateTexture_MainThread();
+    workerThread = std::thread([this]() { WorkLoop_WorkerThread(); });
 }
-
-
-RenderedLayeredMoore::RenderedLayeredMoore(const glm::ivec3& gridSize, const glm::ivec2& renderSize,
-                                           uint64_t seed, uint64_t colorSeed, float startingDensity,
-                                           const LayeredMoore::Generator* generator)
-    : RenderedGrid3D(gridSize, renderSize),
-      state(generator ? *generator : LayeredMoore::Generator{}, gridSize.x, gridSize.y, seed, startingDensity, nullptr)
+CASession::~CASession()
 {
-    //Pick a color palette for the render.
-    pcg32 colorRng{ colorSeed };
-    hues.resize(1 << (state.GeneratorInfo.NLayers - 1));
-    for (glm::vec3& hue : hues)
+    workerThread_KillSignal = true;
+    workerThread_TicksLeft = 0;
+
+    //Drain the worker thread's output until it notices the kill signal and closes.
+    while (!workerThread_KillCompleteSignal || workerThread_HasRender)
     {
-        hue = glm::rgbColor(glm::vec3(
-            Rng32Float01(colorRng) * 360,
-            glm::mix(0.3f, 0.85f, Rng32Float01(colorRng)),
-            glm::mix(0.5f, 0.9f, Rng32Float01(colorRng))
-        ));
+        workerThread_HasRender = false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    workerThread.join(); //Just for completeness
+}
+
+void CASession::Update(int nLogicTicks)
+{
+    //Send sim ticks.
+    if (nLogicTicks > 0)
+        workerThread_TicksLeft += nLogicTicks;
+
+    //Pull texture updates.
+    if (workerThread_HasRender)
+    {
+        UpdateTexture_MainThread();
+        workerThread_HasRender = false;
+    }
+}
+
+void CASession::WorkLoop_WorkerThread()
+{
+    //Note that the atomics were already initialized in the constructor.
+    while (!workerThread_KillSignal)
+    {
+        while (!workerThread_KillSignal && workerThread_TicksLeft == 0)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+
+        //Update the grid.
+        int nUpdatesToRun = workerThread_TicksLeft.exchange(0);
+        nUpdatesToRun = std::min(nUpdatesToRun, NMaxSimTicksPerIteration);
+        if (nUpdatesToRun > 0)
+            workerThread_RenderProgress = UpdateProgressFraction;
+        for (int i = 0; i < nUpdatesToRun && !workerThread_KillSignal; ++i)
+            sim->Tick();
+
+        //Render the grid.
+        while (!workerThread_KillSignal && workerThread_HasRender)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        if (!workerThread_KillSignal)
+            ExecuteRender_AnyThread();
+        workerThread_HasRender = true;
     }
 
-    //Set up our spacetime versions of each parent state.
-    xt::view(GridState, xt::all(), xt::all(), 0) = state.LayerStates.back();
-    for (int parentI = 0; parentI < state.GeneratorInfo.NLayers - 1; ++parentI)
+    assert(!workerThread_KillCompleteSignal);
+    workerThread_KillCompleteSignal = true;
+}
+void CASession::ExecuteRender_AnyThread(bool justClearIt)
+{
+    std::unique_lock<std::shared_mutex> locker(pixelsCPUMutex);
+
+    if (justClearIt)
     {
-        parentStateSpacetime.emplace_back(
-            std::array<size_t, 3>{
-                state.LayerStates[parentI].shape()[0],
-                state.LayerStates[parentI].shape()[1],
-                size_t(gridSize.z)
-            },
-            false
-        );
-        xt::view(parentStateSpacetime[parentI], xt::all(), xt::all(), 0) = state.LayerStates[parentI];
+        pixelsCPU.fill(glm::u8vec4(128, 160, 120, 128));
+        return;
     }
-    nextTimeIdx = 1;
+     
+    TraceGridIsometric(RenderView, RenderSettings, sim->GetGridOpacity(),
+                       std::bind_front(&Grid3DSimulator::GetColorOfOpaqueCell, sim.get()),
+                       pixelsCPU,
+                       [&](float p) { workerThread_RenderProgress = glm::mix(UpdateProgressFraction, 1.0f, p); });
+}
+void CASession::UpdateTexture_MainThread()
+{
+    std::shared_lock<std::shared_mutex> locker(pixelsCPUMutex);
+    pixelsGPU.Update(pixelsCPU);
 }
 
-RenderedLayeredMoore::ColorScheme_t RenderedLayeredMoore::GetColorScheme() const
+void CASession::GuiDrawImage(float scale) const
 {
-    return [&](const glm::ivec3& cellIdx) -> glm::vec3
+    auto cursorInitialPos = ImGui::GetCursorPos();
+    pixelsGPU.DrawInImGui(scale);
+    auto cursorFinalPos = ImGui::GetCursorPos();
+
+    //If rendering is in progress, draw a progress bar overlaid on the image.
+    float progress = workerThread_RenderProgress;
+    if (progress < 1.0f) //Intentional exact comparison
     {
-        auto readParent = [&](int parentI)
-        {
-            int pX = state.LayerParentCoordsBuffer[parentI][0](cellIdx.x),
-                pY = state.LayerParentCoordsBuffer[parentI][1](cellIdx.y);
-            return state.LayerStates[parentI](pX, pY, cellIdx.z);
-        };
-        auto parentStateIdx = state.GeneratorInfo.PackParentStates(parentStateSpacetime.size(), readParent);
-        return hues[parentStateIdx];
-    };
+        ImGui::SetCursorPos(cursorInitialPos);
+
+        float drawWidth = pixelsGPU.Width() * scale,
+              drawHeight = pixelsGPU.Height() * scale;
+        ImGui::SetNextItemWidth(drawWidth);
+        ImGui::ProgressBar(progress, ImVec2(drawWidth, 0), "Rendering...");
+
+        //Simply setting cursor to its final pos trips an assert, as it sits a bit outside the current window bounds.
+        ImGui::SetCursorPos(cursorInitialPos);
+        ImGui::Dummy(ImVec2(drawWidth, drawHeight));
+    }
 }
-TODO: UpdateGrid (looping and non-looping) //TODO: 
 
 
 App::App(glm::vec3 _clearColor, bool* successFlag)
@@ -172,44 +225,18 @@ void App::EndFrame()
 }
 
 
-State::State(App& _app, int stateSizeX, int stateSizeY)
+State::State(App& _app)
     : appContext(_app),
-      state(gen, 1, 1, 0x1, 0.1f, nullptr),
-      rgbaTex(stateSizeX, stateSizeY, true)
+      caManager(glm::ivec2(1024, 1024), std::make_unique<LayeredMoore::Simulator>(
+                  LayeredMoore::Generator{ },
+                  glm::ivec3(16, 16, 16),
+                  0x243242342, 0.3f
+      ))
 {
-    //Set up a random generator.
-    pcg32 rng{ seed };
-    for (LayeredMoore::Rule& rule : gen.RuleTree)
-    {
-        for (int wordI = 0; wordI < (rule.Definition.size() / 8) / sizeof(uint32_t); ++wordI)
-        {
-            uint32_t newBits = rng();
-            for (int bitI = 0; bitI < 32; ++bitI)
-                rule.Definition[bitI + (32 * wordI)] = (newBits >> bitI) & 0x1;
-        }
-    }
-    state = { gen, stateSizeX, stateSizeY, rng(), 0.5f, &warningMsg };
-    if (!warningMsg.empty())
-        warningMsg = std::string("ERROR setting up initial generator:\n") + warningMsg;
-
-    rgbaBuffer.resize(stateSizeX * stateSizeY);
 }
 State::~State()
 {
     
-}
-
-void State::ResizeGenerator(int newX, int newY)
-{
-    pcg32 rng{ seed };
-
-    warningMsg.clear();
-    state = { gen, newX, newY, rng(), 0.5f, &warningMsg };
-    if (!warningMsg.empty())
-        warningMsg = std::string("ERROR resizing generator:\n") + warningMsg;
-
-    rgbaBuffer.resize(newX * newY);
-    rgbaTex = { newX, newY, true };
 }
 
 bool State::Tick(float deltaSeconds)
@@ -230,28 +257,19 @@ bool State::Tick(float deltaSeconds)
     }
 
     elapsedSeconds += deltaSeconds;
-    if (timeOfLastIteration < elapsedSeconds - (1.0f / genIterRate))
-        IterateSim();
+    int nSimTicks = (elapsedSeconds - timeOfLastIteration) * genIterRate;
+    if (nSimTicks > 0)
+    {
+        timeOfLastIteration += nSimTicks / float(genIterRate);
+        caManager.Update(nSimTicks);
+    }
 
     ImGui::Begin("Display"); {
-        rgbaTex.DrawInImGui(2);
+        auto contentMaxWidth = ImGui::GetWindowContentRegionMax().x -
+                                 ImGui::GetWindowContentRegionMin().x;
+        float imgScale = static_cast<float>(contentMaxWidth) / caManager.GetTexture().Width();
+        caManager.GuiDrawImage(imgScale);
     } ImGui::End();
 
     return true;
-}
-void State::IterateSim()
-{
-    timeOfLastIteration = elapsedSeconds;
-    state.Update();
-
-    for (int y = 0; y < rgbaTex.Height(); ++y)
-        for (int x = 0; x < rgbaTex.Width(); ++x)
-        {
-            bool b = state.LayerStates.back()(x, y);
-            rgbaBuffer[x + (y * rgbaTex.Width())] = glm::u8vec4{
-                b, b, b,
-                1
-            } *uint8_t{ 255 };
-        }
-    rgbaTex.Update(rgbaBuffer);
 }

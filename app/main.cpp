@@ -1,4 +1,4 @@
-#include "LevelGen.hpp"
+#include "CA_LayeredMoore.hpp"
 #include "TextureRGBA8.hpp"
 #include "Interface.hpp"
 
@@ -26,12 +26,12 @@ static double lastTime = nan(nullptr);
 
 int main(int, char*[])
 {
-    bool appStarted;
+    bool appStarted = false;
     app.emplace(glm::vec3(0.1f, 0.2f, 0.3f), &appStarted);
     if (!appStarted)
         return 1;
 
-    guiState.emplace(*app, 256, 256);
+    guiState.emplace(*app);
 
     //Enter the main loop.
     #ifdef __EMSCRIPTEN__
