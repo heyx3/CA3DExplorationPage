@@ -5,17 +5,237 @@
 #include <xtensor/containers/xtensor.hpp>
 #include <xtensor/generators/xbuilder.hpp>
 #include <xtensor/core/xmath.hpp>
+#include <imgui.h>
+#include <imgui-knobs.h>
+#include <imgui_internal.h>
+#include <SDL.h>
+
+#include "Base64.hpp"
 
 
 using namespace CALevelGen;
 using namespace CALevelGen::LayeredMoore;
 
 
+//Here is our neighbor bit-ordering, where 0 is lsb and 8 is msb, Y points downward:
+//   7 6 5
+//   4 8 3
+//   2 1 0
+
+SingleRule::UIndex_t SingleRule::PackConfigurationIdx(
+    UIndex_t minXY, UIndex_t midXMinY, UIndex_t maxXMinY,
+    UIndex_t minXMidY, UIndex_t midXY, UIndex_t maxXMidY,
+    UIndex_t minXMaxY, UIndex_t midXMaxY, UIndex_t maxXY
+  )
+{
+    return (minXY    << UIndex_t{ 7 }) | (midXMinY << UIndex_t{ 6 }) | (maxXMinY << UIndex_t{ 5 }) |
+           (minXMidY << UIndex_t{ 4 }) | (midXY    << UIndex_t{ 8 }) | (maxXMidY << UIndex_t{ 3 }) |
+           (minXMaxY << UIndex_t{ 2 }) | (midXMaxY << UIndex_t{ 1 }) | (maxXY    << UIndex_t{ 0 });
+ }
+SingleRule::UIndex_t SingleRule::NeighborBitIdx(int xOffset, int yOffset)
+{
+    assert(xOffset >= -1 && xOffset <= 1);
+    assert(yOffset >= -1 && yOffset <= 1);
+    int xI = xOffset + 1,
+        yI = yOffset + 1;
+
+    return std::array{
+        7, 6, 5,
+        4, 8, 3,
+        2, 1, 0
+    }[xI + (3 * yI)];
+}
+
+SingleRule::SingleRule(uint64_t seed)
+{
+    auto rng = SeedRng(seed, 0xa1b1c02d300e40f5);
+    for (uint64_t wordI = 0; wordI < 8; ++wordI)
+    {
+        //Annoyingly, evaluation order of multiple 'rng()' in one expressoion is not guaranteed.
+        auto wordA = rng(),
+             wordB = rng();
+        uint64_t word = (static_cast<uint64_t>(wordA) << uint64_t{ 32 }) |
+                         static_cast<uint64_t>(wordB);
+
+        uint64_t bitOffset = wordI * 64;
+        for (uint64_t bitI = 0; bitI < 64; ++bitI)
+            Definition[bitI + bitOffset] = (word >> bitI) & 0b1;
+    }
+}
+SingleRule::SingleRule(int birthMin, int birthMax, int surviveMin, int surviveMax)
+{
+    for (UIndex_t neighborConfig = 0; neighborConfig < NBits; ++neighborConfig)
+    {
+        auto nLiveNeighbors = std::popcount(static_cast<uint32_t>(neighborConfig) & 0b011111111u);
+        bool isSelfAlive = (neighborConfig & 0b100000000) != 0;
+
+        bool selfEndsUpAlive = (isSelfAlive && (nLiveNeighbors >= surviveMin && nLiveNeighbors <= surviveMax)) ||
+                               (!isSelfAlive && (nLiveNeighbors >= birthMin && nLiveNeighbors <= birthMax));
+        Definition[neighborConfig] = selfEndsUpAlive;
+    }
+}
+SingleRule::SingleRule(uint64_t r1, uint64_t r2, uint64_t r3, uint64_t r4,
+                       uint64_t r5, uint64_t r6, uint64_t r7, uint64_t r8)
+{
+    auto insert = [&](UIndex_t wordI, uint64_t word)
+    {
+        uint64_t bitOffset = wordI * 64;
+        for (uint64_t bitI = 0; bitI < 64; ++bitI)
+            Definition[bitOffset + bitI] = (word >> bitI) & 0b1;
+    };
+    insert(0, r1);
+    insert(1, r2);
+    insert(2, r3);
+    insert(3, r4);
+    insert(4, r5);
+    insert(5, r6);
+    insert(6, r7);
+    insert(7, r8);
+}
+
+SingleRule::UIndex_t SingleRule::PermuteNeighborConfig(UIndex_t cIn, GridPerm gp)
+{
+    auto permuteTable = BitPermutationTables[static_cast<int>(gp)];
+
+    UIndex_t cOut = 0;
+    for (UIndex_t nI = 0; nI < 9; ++nI)
+    {
+        UIndex_t sourceBit = (cIn >> nI) & UIndex_t{1};
+        cOut |= sourceBit << permuteTable[nI];
+    }
+    return cOut;
+}
+SingleRule SingleRule::MakePermuted(GridPerm gp) const
+{
+    SingleRule out;
+    for (UIndex_t sourceConfig = 0; sourceConfig < NBits; ++sourceConfig)
+        out.Definition[PermuteNeighborConfig(sourceConfig, gp)] = Definition[sourceConfig];
+    return out;
+}
+SingleRule SingleRule::MakeInverted() const
+{
+    return { ~Definition };
+}
+SingleRule SingleRule::MakeScrambled(uint64_t seed, float coverage) const
+{
+    auto rng = SeedRng(seed, 0xaa848484392f0);
+
+    UIndex_t nChoices = std::clamp(
+        static_cast<UIndex_t>((NBits * coverage) + Rng32Float01(rng)),
+        UIndex_t{0},
+        static_cast<UIndex_t>(NBits)
+    );
+    if (nChoices == NBits)
+        return MakeInverted();
+    if (nChoices < 1)
+        return *this;
+
+    SingleRule out = *this;
+    ForRandomSubset(static_cast<UIndex_t>(NBits), nChoices, rng,
+                    [&](UIndex_t c) { out.Definition.flip(c); });
+    return out;
+}
+SingleRule SingleRule::MakeSymmetrized(uint64_t seed, float coverage) const
+{
+    if (coverage <= 0)
+        return *this;
+
+    auto rng = SeedRng(seed, 0xaa8400f);
+
+    //Many configurations are symmetrical in some way, which means
+    //   you can't neatly divide the 512 configurations by the 8 permutations of a square.
+    //This makes it hard to precisely symmetrize X% of configurations
+    //   like how we precisely scramble them above.
+    //Instead, we'll approximate the coverage.
+    Bits_t handledAlready;
+    SingleRule out = *this;
+    for (UIndex_t c = 0; c < NBits; ++c)
+    {
+        if (handledAlready[c])
+            continue;
+
+        std::array<UIndex_t, N_GRID_PERMS> allCs;
+        for (int gp = 0; gp < N_GRID_PERMS; ++gp)
+        {
+            allCs[gp] = PermuteNeighborConfig(c, AllGridPerms[gp]);
+            handledAlready[allCs[gp]] = true;
+        }
+
+        if (Rng32Float01(rng) < coverage)
+        {
+            //One option is to take the "majority vote" for this bit -- median of the bits across the <=8 permutations.
+            //Another is to pick a random choice from among the permutations.
+            //The latter has a much softer effect and we'll use it for now.
+            bool newValue = Definition[allCs[pcg_extras::bounded_rand(rng, N_GRID_PERMS)]];
+            for (UIndex_t c2 : allCs)
+                out.Definition[c2] = newValue;
+        }
+    }
+
+    return out;
+}
+SingleRule SingleRule::MakeInfluenceFlip(int _cellIdx) const
+{
+    assert(_cellIdx >= 0 && _cellIdx < 9);
+    auto cellIdx = static_cast<UIndex_t>(_cellIdx);
+
+    //For each config, swap it with the one where the given neighbor is flipped.
+    Bits_t flippedAlready;
+    SingleRule out;
+    for (UIndex_t c = 0; c < NBits; ++c)
+    {
+        if (flippedAlready[c])
+            continue;
+        
+        UIndex_t cFlip = c ^ (UIndex_t{1} << cellIdx);
+        flippedAlready[c] = true;
+        flippedAlready[cFlip] = true;
+
+        out.Definition[c] = Definition[cFlip];
+        out.Definition[cFlip] = Definition[c];
+    }
+    return out;
+}
+
+void SingleRule::GenerateString(std::vector<char>& outS) const
+{
+    //Copy the bits out into encodable words.
+    std::array<uint64_t, NBits / 64> bitWords;
+    for (size_t wordI = 0; wordI < NBits / 64; ++wordI)
+    {
+        uint64_t nextWord = 0;
+        for (uint64_t bitI = 0; bitI < 64; ++bitI)
+            nextWord |= static_cast<uint64_t>(Definition[bitI + (wordI * 64)]) << bitI;
+
+        bitWords[wordI] = nextWord;
+    }
+
+    EncodeBase64(bitWords, outS);
+}
+std::variant<SingleRule, std::string> SingleRule::FromString(std::string_view& source)
+{
+    if (source.size() < StringEncodingSize)
+        return "Not enough characters for a rule bank";
+
+    std::array<uint64_t, NBits / 64> bitWords;
+    if (!DecodeBase64(source.substr(0, StringEncodingSize), bitWords))
+        return "Not valid base64";
+    source = source.substr(StringEncodingSize);
+
+    return SingleRule{
+        bitWords[0], bitWords[1], bitWords[2], bitWords[3],
+        bitWords[4], bitWords[5], bitWords[6], bitWords[7]
+    };
+}
+
+//Temperance House, Feb 19
+
 bool Generator::Validate() const
 {
     return NLayers > 0 && NLayers <= MaxNLayers &&
            (RuleTree.size() == ExpectedRuleTreeSize(NLayers)) &&
            (LayerUpscales.size() == NLayers - 1) &&
+           (LayerInitialDensities.size() == NLayers) &&
            //All upscale values are nonzero (negatives mean downscale)
            std::accumulate(LayerUpscales.begin(), LayerUpscales.end(),
                            true, [](bool b, int i) { return b && (i != 0); }) &&
@@ -36,13 +256,34 @@ void Generator::Sanitize()
         if (scale == 0)
             scale = 1;
 
+    for (auto i = LayerInitialDensities.size(); i < NLayers; ++i)
+        LayerInitialDensities.push_back(0.3f);
+    LayerInitialDensities.erase(LayerInitialDensities.begin() + NLayers, LayerInitialDensities.end());
+    for (float& d : LayerInitialDensities)
+        d = std::clamp(d, 0.0f, 1.0f);
+
     for (auto i = LayerBorders.size(); i < NLayers; ++i)
         LayerBorders.emplace_back(false);
     LayerBorders.erase(LayerBorders.begin() + NLayers, LayerBorders.end());
 }
 
+glm::ivec2 Generator::GetMinRecommendedResolution() const
+{
+    glm::ivec2 r{ 3, 3 };
+    for (int layerI = 1; layerI < NLayers; ++layerI)
+    {
+        if (LayerUpscales[layerI - 1] > 0)
+            r *= LayerUpscales[layerI - 1];
+        else if (LayerUpscales[layerI - 1] < 0)
+            r = glm::max(glm::ivec2{ 3, 3 }, r / -LayerUpscales[layerI - 1]);
+            //TODO: Inflate the returned r based on how hard we hit the 3x3 clamp, so that clamping was never necessary
+        //LayerUpscales could sometimes be 0 during GUI editing; in this case just pretend it didn't happen.
+    }
+    return r;
+}
+
 State::State(const Generator& generator, int sizeX, int sizeY,
-             uint64_t seed, float startingDensity,
+             uint64_t seed,
              std::string* outWarning)
     : GeneratorInfo(generator)
 {
@@ -60,19 +301,12 @@ State::State(const Generator& generator, int sizeX, int sizeY,
         sizeX = std::max(sizeX, 1);
         sizeY = std::max(sizeY, 1);
     }
-    if (startingDensity < 0 || startingDensity > 1)
-    {
-        if (outWarning)
-            *outWarning += std::string("Starting density should go from 0 to 1; values outside this range are capped\n");
-        startingDensity = std::clamp(startingDensity, 0.0f, 1.0f);
-    }
 
     //Set up the initialization of each layer.
-    //TODO: More options for starting state (even per-layer)
     auto pickPixel = [&](int layerI, size_t posX, size_t posY) -> bool
     {
         auto rng = SeedRng(posX, posY, layerI, seed);
-        return (Rng32Float01(rng) < startingDensity);
+        return (Rng32Float01(rng) < GeneratorInfo.LayerInitialDensities[layerI]);
     };
 
     //The size is defined in terms of the last/most detailed layer, so
@@ -241,34 +475,29 @@ void State::Update()
                     int sizeX = static_cast<int>(targetSize[0]),
                         sizeY = static_cast<int>(targetSize[1]);
 
-                    using U = uint_fast16_t;
-                    auto makeBit = [&](int bitI, int dX, int dY) -> U
+                    using U = SingleRule::UIndex_t;
+                    auto getBit = [&](int dX, int dY) -> U
                     {
                         int nX = static_cast<int>(x) + dX,
                             nY = static_cast<int>(y) + dY;
 
-                        bool bit;
                         if constexpr (Wraps)
                         {
                             nX += (nX < 0) ? sizeX : ((nX >= sizeX) ? -sizeX : 0);
                             nY += (nY < 0) ? sizeY : ((nY >= sizeY) ? -sizeY : 0);
-                            bit = grid(nX, nY);
+                            return grid(nX, nY);
                         }
                         else
                         {
                             bool inBounds = (nX >= 0) && (nY >= 0) && (nX < sizeX) && (nY < sizeY);
-                            bit = inBounds ? grid(nX, nY) : borderIfNotWrapped;
+                            return inBounds ? grid(nX, nY) : borderIfNotWrapped;
                         }
-
-                        return static_cast<U>(U{ bit } << bitI);
                     };
-                    U neighborBits = (
-                        makeBit(0,  -1, -1) | makeBit(1,  0, -1) | makeBit(2,  1, -1) |
-                        makeBit(3,  -1,  0) | makeBit(4,  0,  0) | makeBit(5,  1,  0) |
-                        makeBit(6,  -1,  1) | makeBit(7,  0,  1) | makeBit(8,  1,  1)
-                    );
-
-                    return rule.GetOutputState(neighborBits);
+                    return rule.GetOutputState(SingleRule::PackConfigurationIdx(
+                        getBit(-1, -1), getBit(0, -1), getBit(1, -1),
+                        getBit(-1, 0),  getBit(0, 0),  getBit(1, 0),
+                        getBit(-1, 1),  getBit(0, 1),  getBit(1, 1)
+                    ));
                 };
             };
             auto cellIdcs = xt::meshgrid(
@@ -288,14 +517,324 @@ void State::Update()
     NTicks += 1;
 }
 
+const char* ColorScheme::ChildTypeNamesGuiStrings = "ColorByParentLayers\0";
+void ColorScheme::FullImGuiEditor(std::unique_ptr<ColorScheme>& target,
+                                  bool* didReallocate, bool* didEditExisting)
+{
+    assert(target.get());
+
+    //For simplicity make sure the flag handles are never null.
+    bool dummyReallocate = false,
+         dummyEditExisting = false;
+    if (!didReallocate)
+        didReallocate = &dummyReallocate;
+    if (!didEditExisting)
+        didEditExisting = &dummyEditExisting;
+
+    //Edit the color scheme's type.
+    int currentType = target->GetImGuiTypeID();
+    int newType = currentType;
+    ImGui::SetNextItemWidth(100.0f);
+    *didReallocate = ImGui::Combo("Scheme", &newType, ChildTypeNamesGuiStrings, 1);
+    auto& guiRng = ThreadLocalRng();
+    if (newType != currentType)
+    {
+        switch (newType)
+        {
+            case 0: target = std::make_unique<ColorScheme_ByParentStates>(target->NLayers, guiRng()); break;
+            default: assert(false);
+        }
+    }
+
+    //Edit the scheme itself.
+    *didEditExisting = target->DoImGuiEditor();
+}
+
+void SingleRuleTweakerSettings::Apply(SingleRule& rule, pcg32& rng) const
+{
+    for (int neighborI = 0; neighborI < 9; ++neighborI)
+        if (InfluenceFlips[neighborI])
+            rule = rule.MakeInfluenceFlip(neighborI);
+    if (InvertBits)
+        rule = rule.MakeInverted();
+    rule = rule.MakePermuted(WholePermutation);
+
+    rule = rule.MakeScrambled(rng(), ScramblePercentage);
+    rule = rule.MakeSymmetrized(rng(), SymmetrizePercentage);
+}
+
+void Tweaker::RunEditor()
+{
+    auto guiBank = [&](int layerI, int globalBankI, SingleRuleTweakerSettings& settings)
+    {
+        ImGui::PushID(globalBankI);
+
+        ImGui::Checkbox("~", &settings.InvertBits);
+        ImGui::SetItemTooltip("Inverts the entire ruleset -- a drastic operation!");
+
+        ImGui::SameLine(0, 10);
+        ImGui::BeginGroup();
+            #define CFI_GUI(name, xOff, yOff) \
+                ImGui::Checkbox("##" #name, &settings.InfluenceFlips[SingleRule::NeighborBitIdx(xOff, yOff)])
+
+            CFI_GUI(MinXY, -1, -1);   ImGui::SameLine(0, 5);
+            CFI_GUI(MidXMinY, 0, -1); ImGui::SameLine(0, 5);
+            CFI_GUI(MaxXMinY, 1, -1); ImGui::SameLine(0, 5);
+            ImGui::Text("|");
+
+            CFI_GUI(MinXMidY, -1, 0); ImGui::SameLine(0, 5);
+            CFI_GUI(MidXY, 0, 0);     ImGui::SameLine(0, 5);
+            CFI_GUI(MaxXMidY, 1, 0);  ImGui::SameLine(0, 5);
+            ImGui::Text("|");
+
+            CFI_GUI(MinXMaxY, -1, 1); ImGui::SameLine(0, 5);
+            CFI_GUI(MidXMaxY, 0, 1);  ImGui::SameLine(0, 5);
+            CFI_GUI(MaxXY, 1, 1);     ImGui::SameLine(0, 5);
+            ImGui::Text("V");
+
+            #undef CFI_GUI
+        ImGui::EndGroup();
+        ImGui::SetItemTooltip("Reverses the input of particular neighbor cells");
+
+        ImGui::SameLine(0, 10);
+        auto chosenPerm = std::to_underlying(settings.WholePermutation);
+        ImGui::SetNextItemWidth(50.0f);
+        if (ImGui::Combo("##GridPermutation", &chosenPerm, GridPermShortNames.data(), GridPermShortNames.size()))
+            settings.WholePermutation = static_cast<GridPerm>(chosenPerm);
+        ImGui::SetItemTooltip("Rotates/reflects the entire ruleset,\nequivalent to rotating/reflecting the grid it operates on");
+
+        float scramblePercent = settings.ScramblePercentage * 100;
+        if (ImGuiKnobs::Knob("Scramble", &scramblePercent, 0, 100,
+                             0, "%.1f%%", ImGuiKnobVariant_Dot, 0,
+                             ImGuiKnobFlags_AlwaysClamp,
+                             100, -1.0f, -1.0f))
+        {
+            settings.ScramblePercentage = scramblePercent / 100;
+        }
+        ImGui::SetItemTooltip("Flips some percentage of rule bits. Flipping 100%% is equivalent to toggling '~'");
+        ImGui::SameLine(0, 10);
+        float symmetrizePercent = settings.SymmetrizePercentage * 100;
+        if (ImGuiKnobs::Knob("Symmetrize", &symmetrizePercent, 0, 100,
+                             0, "%.1f%%", ImGuiKnobVariant_Dot, 0,
+                             ImGuiKnobFlags_AlwaysClamp,
+                             100, -1.0f, -1.0f))
+        {
+            settings.SymmetrizePercentage = symmetrizePercent / 100;
+        }
+        ImGui::SetItemTooltip("Fixes a random fraction of the ruleset to be symmetrical");
+
+        ImGui::PopID();
+    };
+    auto guiLayer = [&](int layerI, SingleLayerTweakerSettings& settings)
+    {
+        ImGui::PushID(layerI);
+
+        float densityPct = Gen.LayerInitialDensities[layerI] * 100;
+        if (ImGuiKnobs::Knob("Initial Density", &densityPct, 0, 100,
+                             0, "%.1f%%", ImGuiKnobVariant_Dot,
+                             0, ImGuiKnobFlags_AlwaysClamp,
+                             100, -1.0f, -1.0f))
+        {
+            Gen.LayerInitialDensities[layerI] = densityPct / 100;
+        }
+
+        ImGui::SameLine(0, 10);
+        auto& borderSetting = Gen.LayerBorders[layerI];
+        int borderEnum = borderSetting.has_value() ? (*borderSetting ? 2 : 1) : 0;
+        ImGui::SetNextItemWidth(60.0f);
+        if (ImGui::Combo("Border", &borderEnum, "Wrap\0False\0True\0", 3))
+        {
+            switch (borderEnum)
+            {
+                case 0: borderSetting.reset(); break;
+                case 1: borderSetting = false; break;
+                case 2: borderSetting = true; break;
+                default: assert(false); break;
+            }
+        }
+        ImGui::SetItemTooltip("The boundary behavior -- constant false, constant true, or wrapped");
+
+        if (layerI > 0)
+        {
+            auto& upscale = Gen.LayerUpscales[layerI - 1];
+            ImGui::SameLine(0, 10);
+            ImGui::SetNextItemWidth(60.0f);
+            ImGui::DragInt("Scale", &upscale);
+            if (ImGui::IsItemDeactivatedAfterEdit() && upscale == 0)
+                upscale = 2;
+            ImGui::SetItemTooltip("Scale of this layer's resolution compared to its coarser parent.\n"
+                                    "You can use negative values to make this layer *more* coarse than its parent.\n"
+                                    "Strongly recommend using 2 in most cases");
+        }
+
+        //On a new line, edit each rule bank for this layer.
+        int firstBankI = Gen.GetFirstBankIdx(layerI);
+        for (int bankI = 0; bankI < Gen.GetBankCount(layerI); ++bankI)
+        {
+            if (bankI > 0)
+            {
+                ImGui::SameLine(0, 5);
+                ImGui::SeparatorEx(ImGuiSeparatorFlags_Vertical, 2.0f);
+                ImGui::SameLine(0, 5);
+            }
+            
+            ImGui::BeginGroup();
+            guiBank(layerI, bankI + firstBankI, settings.Bank[bankI]);
+            ImGui::EndGroup();
+        }
+
+        ImGui::PopID();
+    };
+
+    //Edit resolution.
+    //Let the user know if they're picking one that's too low.
+    //Prevent them from picking one that's too high.
+    auto minRes2D = Gen.GetMinRecommendedResolution();
+    uint64_t maxCellCount = uint64_t{ 1024 } * 1024 * uint64_t{ 512 };
+    bool resIsSmall = (Resolution.x < minRes2D.x || Resolution.y < minRes2D.y);
+    if (resIsSmall)
+        ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4{ 1.0f, 0.5f, 0.5f, 1.0f });
+    ImGui::DragInt3("Resolution", &Resolution.x, 1, 1, 8192,
+                    "%d", ImGuiSliderFlags_AlwaysClamp);
+    if (resIsSmall)
+    {
+        ImGui::SetItemTooltip("Smaller than recommended min of {%i, %i, 1}!", minRes2D.x, minRes2D.y);
+        ImGui::PopStyleColor();
+    }
+    else
+    {
+        ImGui::SetItemTooltip("Recommend at least {%i, %i, 1}", minRes2D.x, minRes2D.y);
+    }
+    //Correct resolutions that are too large.
+    auto countCells = [&]() { return static_cast<uint64_t>(Resolution.x) *
+                                     static_cast<uint64_t>(Resolution.y) *
+                                     static_cast<uint64_t>(Resolution.z); };
+    if (countCells() > maxCellCount)
+        Resolution.z = std::max(1ull, maxCellCount / (static_cast<uint64_t>(Resolution.x) * Resolution.y));
+    if (countCells() > maxCellCount)
+    {
+        if (Resolution.x > Resolution.y)
+            Resolution.x = std::max(1ull, maxCellCount / static_cast<uint64_t>(Resolution.y));
+        else
+            Resolution.y = std::max(1ull, maxCellCount / static_cast<uint64_t>(Resolution.x));
+    }
+
+    //Add/remove layers.
+    assert(Gen.NLayers > 0);
+    ImGui::BeginDisabled(Gen.NLayers >= Generator::MaxNLayers);
+    if (ImGui::Button("Add finer layer"))
+    {
+        //Add the layer to the tweaker settings.
+        //If there's a deleted layer in storage, resurrect it.
+        if (Settings.DeletedLayers.empty())
+        {
+            Settings.PerLayer.emplace_back();
+            for (int bankI = 0; bankI < Gen.GetBankCount(Gen.NLayers); ++bankI)
+                Settings.PerLayer.back().Bank.emplace_back();
+        }
+        else
+        {
+            assert(Settings.DeletedLayers.back().Bank.size() == Gen.GetBankCount(Gen.NLayers));
+            Settings.PerLayer.emplace_back(std::move(Settings.DeletedLayers.back()));
+            Settings.DeletedLayers.pop_back();
+        }
+
+        //Add the layer to the generator settings.
+        Gen.NLayers += 1;
+        Gen.LayerBorders.emplace_back(std::nullopt);
+        Gen.LayerInitialDensities.push_back(0.3f);
+        Gen.LayerUpscales.push_back(2);
+        for (int bankI = 0; bankI < Gen.GetBankCount(Gen.NLayers - 1); ++bankI)
+            Gen.RuleTree.emplace_back(3, 3, 2, 3);
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine(0, 20);
+    ImGui::BeginDisabled(Gen.NLayers <= 1);
+    if (ImGui::Button("Remove finest layer"))
+    {
+        //Move the tweaker settings for this layer into the graveyard.
+        Settings.DeletedLayers.emplace_back(std::move(Settings.PerLayer.back()));
+        Settings.PerLayer.pop_back();
+
+        //Remove the layer from the generator settings.
+        Gen.NLayers -= 1;
+        Gen.LayerBorders.pop_back();
+        Gen.LayerInitialDensities.pop_back();
+        Gen.LayerUpscales.pop_back();
+        Gen.RuleTree.erase(Gen.RuleTree.begin() + Gen.GetFirstBankIdx(Gen.NLayers),
+                           Gen.RuleTree.end());
+    }
+    ImGui::EndDisabled();
+
+    //Edit each layer.
+    for (int layerI = 0; layerI < Gen.NLayers; ++layerI)
+        guiLayer(layerI, Settings.PerLayer[layerI]);
+
+    ColorScheme::FullImGuiEditor(Coloring);
+}
+std::unique_ptr<Grid3DSimulator> Tweaker::StartNewRun(uint64_t seed) const
+{
+    //Copy the generator, apply the queued-up tweaks to it, and start the run.
+
+    //The incoming seed is for the run; tweaks should be truly random.
+    auto& tweakerRng = ThreadLocalRng();
+
+    auto newGen = Gen;
+    for (int layerI = 0; layerI < Gen.NLayers; ++layerI)
+    {
+        int nBanks = newGen.GetBankCount(layerI),
+            firstGlobalBank = newGen.GetFirstBankIdx(layerI);
+        for (int bankI = 0; bankI < nBanks; ++bankI)
+        {
+            auto& rule = newGen.RuleTree[firstGlobalBank + bankI];
+            auto& tweak = Settings.PerLayer[layerI].Bank[bankI];
+            tweak.Apply(rule, tweakerRng);
+        }
+    }
+
+    //There shouldn't be a problem starting the generator, so if we hit one then display it.
+    std::string warning;
+    auto outSim = std::make_unique<Simulator>(
+        newGen, Resolution, seed,
+        Coloring.get(), &Settings,
+        &warning
+    );
+    if (!warning.empty())
+    {
+        SDL_ShowSimpleMessageBox(
+            SDL_MESSAGEBOX_WARNING,
+            "Problem starting LayeredMoore CA", warning.c_str(),
+            SDL_GL_GetCurrentWindow() //Null if this thread has no window, which SDL allows
+        );
+    }
+
+    return outSim;
+}
 
 Simulator::Simulator(const Generator& generator, const glm::ivec3& resolution,
-                     uint64_t seed, float startingDensity,
+                     uint64_t seed,
+                     const ColorScheme* coloring,
+                     const TweakerSettings* sourceTweaks,
                      std::string* outWarning)
-    : CaState(generator, resolution.x, resolution.y, seed, startingDensity, outWarning),
+    : CaState(generator, resolution.x, resolution.y, seed, outWarning),
       Looping(false),
       NextTimeIdx(0)
 {
+    if (coloring)
+        Coloring = coloring->Clone();
+    else
+        Coloring = std::make_unique<ColorScheme_ByParentStates>(CaState.GeneratorInfo.NLayers, seed);
+
+    if (sourceTweaks)
+    {
+        SourceSettings = *sourceTweaks;
+        assert(SourceSettings.PerLayer.size() == CaState.GeneratorInfo.NLayers);
+    }
+    else
+    {
+        SourceSettings = { CaState.GeneratorInfo.NLayers };
+    }
+
     for (int layerI = 0; layerI < CaState.GeneratorInfo.NLayers; ++layerI)
     {
         LayerSpacetimeStates.emplace_back(std::array<size_t, 3>{{
@@ -308,12 +847,15 @@ Simulator::Simulator(const Generator& generator, const glm::ivec3& resolution,
 glm::vec3 Simulator::GetColorOfOpaqueCell(const glm::ivec3& idx) const
 {
     if (Coloring)
-        return Coloring->GetColor(idx);
+        return Coloring->GetColor(*this, idx);
     else
         return glm::vec3(0.8, 0.5, 0.2);
 }
 bool Simulator::Tick()
 {
+    Coloring->NLayers = CaState.GeneratorInfo.NLayers;
+    Coloring->Refresh();
+
     int nLayers = static_cast<int>(LayerSpacetimeStates.size()),
         nSlices = static_cast<int>(LayerSpacetimeStates.back().shape()[2]);
     if (!Looping && NextTimeIdx >= nSlices)
@@ -322,7 +864,7 @@ bool Simulator::Tick()
 
     CaState.Update();
     for (int layerI = 0; layerI < nLayers; ++layerI)
-        xt::view(LayerSpacetimeStates[layerI], xt::all(), xt::all(), NextTimeIdx) = CaState.LayerStates[layerI];
+        xt::view(LayerSpacetimeStates[layerI], xt::all(), xt::all(), static_cast<size_t>(NextTimeIdx)) = CaState.LayerStates[layerI];
 
     NextTimeIdx += 1;
     return true;
@@ -332,31 +874,54 @@ void ColorScheme_ByParentStates::Refresh()
 {
     ColorScheme::Refresh();
 
-    auto nExpectedColors = size_t(1) << static_cast<size_t>(Owner.CaState.GeneratorInfo.NLayers - 1);
+    auto nExpectedColors = size_t(1) << static_cast<size_t>(NLayers - 1);
+    auto rng = SeedRng(Seed, 0x11110010ffabc);
 
-    if (PrecomputedValues.size() > nExpectedColors)
-        PrecomputedValues.erase(PrecomputedValues.begin() + nExpectedColors, PrecomputedValues.end());
-
-    while (PrecomputedValues.size() < nExpectedColors)
+    PrecomputedValues.clear();
+    for (int i = 0; i < nExpectedColors; ++i)
     {
-        auto rng = SeedRng(Seed, PrecomputedValues.size());
+        //Annoyingly, evaluation order of multiple 'rng()' in one expressoion is not guaranteed.
+        auto f1 = Rng32Float01(rng),
+             f2 = Rng32Float01(rng),
+             f3 = Rng32Float01(rng);
         PrecomputedValues.push_back(glm::rgbColor(glm::vec3(
-            Rng32Float01(rng) * 360,
-            glm::mix(0.3f, 0.85f, Rng32Float01(rng)),
-            glm::mix(0.5f, 0.9f, Rng32Float01(rng))
+            f1 * 360,
+            glm::mix(0.3f, 0.85f, f2),
+            glm::mix(0.5f, 0.9f, f3)
         )));
     }
 }
-glm::vec3 ColorScheme_ByParentStates::GetColor(const glm::ivec3& cellIdx) const
+glm::vec3 ColorScheme_ByParentStates::GetColor(const Simulator& sim, const glm::ivec3& cellIdx) const
 {
-    auto parentStateIdx = Owner.CaState.GeneratorInfo.PackParentStates(
-        Owner.CaState.GeneratorInfo.NLayers - 1,
+    assert(NLayers == sim.CaState.GeneratorInfo.NLayers);
+    assert(PrecomputedValues.size() == (size_t(1) << static_cast<size_t>(NLayers - 1)));
+
+    auto parentStateIdx = sim.CaState.GeneratorInfo.PackParentStates(
+        NLayers - 1,
         [&](int parentI) -> bool
         {
-            int pX = Owner.CaState.LayerParentCoordsBuffer[parentI][0](cellIdx.x),
-                pY = Owner.CaState.LayerParentCoordsBuffer[parentI][1](cellIdx.y);
-            return Owner.LayerSpacetimeStates[parentI](pX, pY, cellIdx.z);
+            int pX = sim.CaState.LayerParentCoordsBuffer[parentI][0](cellIdx.x),
+                pY = sim.CaState.LayerParentCoordsBuffer[parentI][1](cellIdx.y);
+            return sim.LayerSpacetimeStates[parentI](pX, pY, cellIdx.z);
         }
     );
     return PrecomputedValues[parentStateIdx];
+}
+bool ColorScheme_ByParentStates::DoImGuiEditor()
+{
+    bool result = false;
+
+    if (ImGui::InputScalar("Seed", ImGuiDataType_U64, &Seed,
+                           nullptr, nullptr, //No +/- step buttons
+                           "%016llX",
+                           ImGuiInputTextFlags_CharsHexadecimal |
+                             ImGuiInputTextFlags_CharsUppercase))
+    {
+        result = true;
+        Refresh();
+    }
+
+    //TODO: Visualize the colors with a litle tree of squares
+
+    return result;
 }

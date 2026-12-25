@@ -10,6 +10,7 @@
 
 #ifdef __EMSCRIPTEN__
     #include <GLES3/gl3.h>
+    #include <emscripten/html5.h>
 #else
     #include <GL/glew.h>
 #endif
@@ -31,17 +32,18 @@ int main(int, char*[])
     if (!appStarted)
         return 1;
 
-    guiState.emplace(*app);
+    guiState.emplace();
 
     //Enter the main loop.
     #ifdef __EMSCRIPTEN__
-        emscripten_request_animation_frame_loop([](double time, void*) {
+        emscripten_request_animation_frame_loop([](double timeMs, void*) {
+            double timeS = timeMs / 1000.0;
             double deltaSeconds;
             if (isnan(lastTime))
                 deltaSeconds = 0.01;
             else
-                deltaSeconds = time - lastTime;
-            lastTime = time;
+                deltaSeconds = timeS - lastTime;
+            lastTime = timeS;
 
             return guiState->Tick(static_cast<float>(deltaSeconds));
         }, nullptr);
@@ -61,5 +63,7 @@ int main(int, char*[])
         }
     #endif
 
+    guiState.reset();
+    app.reset();
     return 0;
 }

@@ -10,6 +10,10 @@
 #include <imgui_impl_sdl2.h>
 #include <imgui_impl_opengl3.h>
 
+#ifdef __EMSCRIPTEN__
+    #include <emscripten.h>
+#endif
+
 using namespace CALevelGen;
 using namespace CALevelGen::Interface;
 
@@ -21,11 +25,42 @@ namespace
     const float UpdateProgressFraction = 0.1f;
 }
 
-CASession::CASession(const glm::ivec2& viewResolution, std::unique_ptr<Grid3DSimulator>&& _sim)
+//In the browser, Dear ImGUI's settings (e.g. window layout) are kept in localStorage.
+//All pages on one domain share localStorage, so we'll key it with this project's name.
+//Storage may be blocked or full, in which case we simply give up on storing settings.
+//
+//This block defines the following JS-level functions:
+//  * void saveGuiSettings(string contents)
+//  * string loadGuiSettings()
+#ifdef __EMSCRIPTEN__
+    EM_JS_DEPS(guiSettings, "$UTF8ToString,$stringToNewUTF8");
+    EM_JS(void, saveGuiSettings, (const char* ini), {
+        try { localStorage.setItem("CALevelGen/imgui.ini", UTF8ToString(ini)); }
+        catch (e) { console.warn("Couldn't save GUI settings:", e); }
+    });
+    //Returns null if there are no settings. Otherwise, you must free() the returned string.
+    EM_JS(char*, loadGuiSettings, (), {
+        try
+        {
+            const ini = localStorage.getItem("CALevelGen/imgui.ini");
+            return ini ? stringToNewUTF8(ini) : 0;
+        }
+        catch (e)
+        {
+            console.warn("Couldn't load GUI settings:", e);
+            return 0;
+        }
+    });
+#endif
+
+
+CASession::CASession(int id, const glm::ivec2& viewResolution,
+                     std::unique_ptr<Grid3DSimulator>&& _sim)
     : pixelsCPU(std::array{ static_cast<size_t>(viewResolution.x), static_cast<size_t>(viewResolution.y) },
                 glm::u8vec4(100, 100, 100, 255)),
       pixelsGPU(viewResolution.x, viewResolution.y, true, pixelsCPU),
       sim(std::move(_sim)),
+      ID(id),
       workerThread_KillSignal(false),
       workerThread_KillCompleteSignal(false),
       workerThread_HasRender(false),
@@ -40,14 +75,7 @@ CASession::~CASession()
 {
     workerThread_KillSignal = true;
     workerThread_TicksLeft = 0;
-
-    //Drain the worker thread's output until it notices the kill signal and closes.
-    while (!workerThread_KillCompleteSignal || workerThread_HasRender)
-    {
-        workerThread_HasRender = false;
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-    workerThread.join(); //Just for completeness
+    workerThread.join();
 }
 
 void CASession::Update(int nLogicTicks)
@@ -74,25 +102,33 @@ void CASession::WorkLoop_WorkerThread()
 
         //Update the grid.
         int nUpdatesToRun = workerThread_TicksLeft.exchange(0);
-        nUpdatesToRun = std::min(nUpdatesToRun, NMaxSimTicksPerIteration);
-        if (nUpdatesToRun > 0)
+        bool needsRender = false;
+        if (nUpdatesToRun == -1)
+        {
+            workerThread_RenderProgress = 0;
+            needsRender = sim->Finish();
             workerThread_RenderProgress = UpdateProgressFraction;
-        bool hasUpdates = false;
-        for (int i = 0; i < nUpdatesToRun && !workerThread_KillSignal; ++i)
-            hasUpdates |= sim->Tick();
+        }
+        else
+        {
+            workerThread_RenderProgress = 0;
 
-        //Render the grid.
+            nUpdatesToRun = std::min(nUpdatesToRun, NMaxSimTicksPerIteration);
+            for (int i = 0; i < nUpdatesToRun && !workerThread_KillSignal; ++i)
+                needsRender |= sim->Tick();
+
+            workerThread_RenderProgress = UpdateProgressFraction;
+        }
+
+        //Render the grid, but wait until the previous render has been taken.
         while (!workerThread_KillSignal && workerThread_HasRender)
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        if (!workerThread_KillSignal && hasUpdates)
+        if (!workerThread_KillSignal && needsRender)
         {
             ExecuteRender_AnyThread();
             workerThread_HasRender = true;
         }
-        else
-        {
-            workerThread_RenderProgress = 1.0f;
-        }
+        workerThread_RenderProgress = 1;
     }
 
     assert(!workerThread_KillCompleteSignal);
@@ -107,7 +143,7 @@ void CASession::ExecuteRender_AnyThread(bool justClearIt)
         pixelsCPU.fill(glm::u8vec4(128, 160, 120, 128));
         return;
     }
-     
+    
     TraceGridIsometric(RenderView, RenderSettings, sim->GetGridOpacity(),
                        std::bind_front(&Grid3DSimulator::GetColorOfOpaqueCell, sim.get()),
                        pixelsCPU,
@@ -143,9 +179,23 @@ void CASession::GuiDrawImage(float scale) const
 }
 
 
+namespace
+{
+    App*& GetThreadLocalAppHandle() { thread_local App* a = nullptr; return a; }
+}
+App* App::GetAppForThisThread()
+{
+    return GetThreadLocalAppHandle();
+}
+
 App::App(glm::vec3 _clearColor, bool* successFlag)
     : clearColor(_clearColor)
 {
+    //Update the singleton reference to hold this app.
+    App*& threadLocalHandle = GetThreadLocalAppHandle();
+    assert(threadLocalHandle == nullptr);
+    threadLocalHandle = this;
+
     SDL_Init(SDL_INIT_VIDEO);
         
     displayScale = ImGui_ImplSDL2_GetContentScaleForDisplay(0);
@@ -185,12 +235,23 @@ App::App(glm::vec3 _clearColor, bool* successFlag)
 
     ImGuiIO& guiIO = ImGui::GetIO();
     guiIO.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    guiIO.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
 
     //For an Emscripten build we are disabling file-system access,
     //   so don't attempt to do a fopen() of the imgui.ini file.
-    //You may load settings manually with LoadIniSettingsFromMemory().
+    //Instead, load the settings from localStorage; EndFrame() saves them.
     if (IsEmscripten)
         guiIO.IniFilename = nullptr;
+    #ifdef __EMSCRIPTEN__
+        //Save soon after each change, as the page could be closed at any time.
+        guiIO.IniSavingRate = 1.0f;
+
+        if (char* savedSettings = loadGuiSettings())
+        {
+            ImGui::LoadIniSettingsFromMemory(savedSettings);
+            free(savedSettings);
+        }
+    #endif
 
     ImGui::StyleColorsDark();
     auto& guiStyle = ImGui::GetStyle();
@@ -212,6 +273,11 @@ App::~App()
     SDL_GL_DeleteContext(glContext);
     SDL_DestroyWindow(window);
     SDL_Quit();
+
+    //Remove the singleton handle.
+    App*& singletonHandle = GetThreadLocalAppHandle();
+    assert(singletonHandle == this);
+    singletonHandle = nullptr;
 }
 
 void App::StartFrame()
@@ -221,6 +287,10 @@ void App::StartFrame()
     ImGui_ImplSDL2_NewFrame();
     ImGui::NewFrame();
 
+    //Let GUI windows dock to the edges and center of the app window.
+    //Leave the empty center see-through, so the clear color is still visible.
+    ImGui::DockSpaceOverViewport(0, nullptr, ImGuiDockNodeFlags_PassthruCentralNode);
+
     glClearColor(clearColor.x, clearColor.y, clearColor.z, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 }
@@ -229,17 +299,32 @@ void App::EndFrame()
     ImGui::Render();
     ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
     SDL_GL_SwapWindow(window);
+
+    #ifdef __EMSCRIPTEN__
+        auto& guiIO = ImGui::GetIO();
+        if (guiIO.WantSaveIniSettings)
+        {
+            saveGuiSettings(ImGui::SaveIniSettingsToMemory());
+            guiIO.WantSaveIniSettings = false;
+        }
+    #endif
 }
 
 
-State::State(App& _app)
-    : appContext(_app),
-      caManager(glm::ivec2(512, 512), std::make_unique<LayeredMoore::Simulator>(
-                  LayeredMoore::Generator{ },
-                  glm::ivec3(16, 16, 16),
-                  0x24abc3242342, 0.3f
-      ))
+State::State()
+    : appContext(*GetThreadLocalAppHandle())
 {
+    assert(GetThreadLocalAppHandle() != nullptr);
+
+    caSessions.emplace_back(
+        nextSessionID - 1,
+        glm::ivec2(512, 512),
+        std::make_unique<LayeredMoore::Simulator>(
+            LayeredMoore::Generator{ },
+            glm::ivec3(16, 16, 16),
+            0x24abc3242342
+        )
+    );
 }
 State::~State()
 {
@@ -254,23 +339,50 @@ bool State::Tick(float deltaSeconds)
     //Process OS/browser events.
     SDL_Event newEvent;
     auto hasEvent = static_cast<bool>(SDL_PollEvent(&newEvent));
-    if (hasEvent && !ImGui_ImplSDL2_ProcessEvent(&newEvent))
+    while (hasEvent)
     {
-        //Event wasn't swallowed by the GUI; handle it here.
-        //NOTE: Do still check io.WantCaptureMouse and io.WantCaptureKeyboard.
+        if (!ImGui_ImplSDL2_ProcessEvent(&newEvent))
+        {
+            //Event wasn't swallowed by the GUI; handle it here.
+            //NOTE: Do still check io.WantCaptureMouse and io.WantCaptureKeyboard.
 
-        if (newEvent.type == SDL_QUIT || newEvent.type == SDL_APP_TERMINATING)
-            return false;
+            if (newEvent.type == SDL_QUIT || newEvent.type == SDL_APP_TERMINATING)
+                return false;
+        }
+
+        hasEvent = static_cast<bool>(SDL_PollEvent(&newEvent));
     }
 
+    //Process timing and main-thread logic.
     elapsedSeconds += deltaSeconds;
     int nSimTicks = (elapsedSeconds - timeOfLastIteration) * genIterRate;
     if (nSimTicks > 0)
-    {
         timeOfLastIteration += nSimTicks / float(genIterRate);
-        caManager.Update(nSimTicks);
+    for (size_t sI = 0; sI < caSessions.size(); ++sI)
+    {
+        caSessions[sI].Update(nSimTicks);
+        bool stayOpen = true;
+        bool currentlyOpen = ImGui::Begin(
+            (std::string("Sim ") + std::to_string(caSessions[sI].ID)).c_str(),
+            &stayOpen,
+            ImGuiWindowFlags_AlwaysAutoResize |
+              ImGuiWindowFlags_NoResize |
+              ImGuiWindowFlags_NoSavedSettings
+        );
+
+        //TODO: "tweak" button
+        if (stayOpen && currentlyOpen)
+            caSessions[sI].GuiDrawImage(0.5f);
+        if (!stayOpen)
+        {
+            caSessions.erase(caSessions.begin() + sI);
+            sI -= 1;
+        }
+
+        ImGui::End();
     }
 
+    //Lay out the GUI.
     ImGui::Begin("Display"); {
         auto contentMaxWidth = ImGui::GetWindowContentRegionMax().x -
                                  ImGui::GetWindowContentRegionMin().x;

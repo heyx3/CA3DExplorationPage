@@ -6,9 +6,11 @@
 #include <cassert>
 #include <type_traits>
 #include <random>
+#include <memory>
 #include <optional>
 #include <span>
 #include <limits>
+#include <bitset>
 #include <algorithm>
 #include <numeric>
 
@@ -35,7 +37,7 @@ namespace CALevelGen
 
     //Invokes your lambda on destruction.
     template<typename F>
-    struct ScopeCleanup
+    struct [[nodiscard]] ScopeCleanup
     {
         F&& toDo;
         ~ScopeCleanup() { toDo(); }
@@ -51,10 +53,10 @@ namespace CALevelGen
 
     //Precomputes an efficient transformation from a "source" pixel index range to a "destination",
     //   matching the behavior of Nearest texture filtering.
+    //Operates on one axis, so keep one per-component.
     //
     //Construct it with the source and destination pixel count,
     //   then invoke it with the source pixel index to get the destination pixel index.
-    //Operates on one axis, so keep one per-component.
     //
     //Precision issues occur for source sizes above 2^16; fortunately that's not likely in our use-case.
     struct NearestCoordMapper
@@ -62,10 +64,10 @@ namespace CALevelGen
         //Based on a neat trick: treat a uint64 as a fixed-point value,
         //  with the top 32 bits being the integer and bottom 32 bits being the fraction.
         //
-        //In this format, multiplication and division are still done with more-or-less standard integer division.
+        //In this format, multiplication and division are still done with more-or-less standard integer math.
         //But now division produces 32 extra bits of fractional precision!
         //
-        //At runtime, you apply this ratio to a uint32 coordinate and truncate the fractional component.
+        //At runtime, you apply this ratio to a uint32 coordinate and truncate the fractional part.
         //There are some technical details to the math which I'm skimming over.
 
         uint64_t Multiplier_FixedPoint;
@@ -263,6 +265,18 @@ namespace CALevelGen
     }
 
 
+    //Interface for displaying a Dear ImGUI editor to tweak a CA-based simulation based on some previous one.
+    class Grid3DTweaker
+    {
+    public:
+
+        virtual ~Grid3DTweaker() = default;
+
+        //Runs this instance's editor.
+        virtual void RunEditor() = 0;
+        //Starts a new simulation with the tweaks from this class's editing.
+        virtual std::unique_ptr<class Grid3DSimulator> StartNewRun(uint64_t seed) const = 0;
+    };
     //Generalized interface for updating and coloring a CA-based simulation.
     class Grid3DSimulator
     {
@@ -273,11 +287,32 @@ namespace CALevelGen
 
         //Returns whether anything actually changed (i.e. whether re-rendering is needed).
         virtual bool Tick() = 0;
+        //Jumps to the end of the sim (by default, calls Tick() until it returns false).
+        //After this, all calls to Tick() should return false.
+        //Returns whether anything actually changed (i.e. whether re-rendering is needed).
+        virtual bool Finish()
+        {
+            if (!Tick())
+                return false;
+
+            while (true)
+                if (!Tick())
+                    return true;
+        }
+
         virtual glm::vec3 GetColorOfOpaqueCell(const glm::ivec3& idx) const { return glm::vec3(0.5, 0.5, 0.3); }
+        virtual std::unique_ptr<Grid3DTweaker> StartTweaking() const = 0;
+
+        //Called during GUI logic when visualizing this simulator in detal.
+        //Recommend lazy-instantiating any needed resources, as this visualizer isn't always used.
+        virtual void VisualizeDetailsInGUI() const { }
     };
 
 
     #pragma region Rng helpers
+
+    //Gets a nondeterministic RNG, for things that aren't supposed to be seed-driven.
+    extern pcg32& ThreadLocalRng();
 
     //splitmix64's finalizer; a good way to hash an integer.
     inline uint64_t HashU64(uint64_t z)
@@ -325,6 +360,33 @@ namespace CALevelGen
         //   to get a float in [0, 1).
         //PCG's best bits are the upper ones, and we mainly use PCG in this project, so take those.
         return static_cast<float>(rng() >> 8) * 0x1p-24f;
+    }
+
+    //Randomly picks M indices from 0 to N-1, using an efficient algorithm.
+    //Runs your lambda on each chosen index.
+    template<typename ToDo, typename I, typename G>
+        requires std::uniform_random_bit_generator<std::remove_reference_t<G>> &&
+                 (std::remove_reference_t<G>::min() == 0 &&
+                  std::remove_reference_t<G>::max() == std::numeric_limits<uint32_t>::max())
+    inline void ForRandomSubset(I nChoices, I nSelections,
+                                G&& rng, ToDo&& toDo)
+    {
+        //Use Selection Sampling: with the right choice of probabilities,
+        //  we can just iterate through the options in order and test each one.
+
+        auto nSelectionsLeft = static_cast<uint32_t>(std::clamp(
+            nSelections,
+            I{0}, nChoices
+        ));
+        for (I i = 0; i < nChoices && nSelectionsLeft > 0; ++i)
+        {
+            auto remaining = static_cast<uint32_t>(nChoices - i);
+            if (pcg_extras::bounded_rand(rng, remaining) < nSelectionsLeft)
+            {
+                toDo(i);
+                nSelectionsLeft -= 1;
+            }
+        }
     }
 
     #pragma endregion

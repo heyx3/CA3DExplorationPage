@@ -37,6 +37,8 @@ namespace CALevelGen
         {
         public:
 
+            //Uniquely identifies this instance, e.g. for ImGui ID's.
+            int ID = 0;
             //If simulation (or especially rendering) gets too slow,
             //   the queue of ticks to run can grow larger each frame!
             //This is a hard cap on how many ticks actually run in a single go-around --
@@ -47,11 +49,13 @@ namespace CALevelGen
             Rendering::Viewport RenderView;
             const auto& GetTexture() const { return pixelsGPU; }
 
-            CASession(const glm::ivec2& viewResolution, std::unique_ptr<Grid3DSimulator>&& _sim);
+            CASession(int id, const glm::ivec2& viewResolution, std::unique_ptr<Grid3DSimulator>&& _sim);
             ~CASession();
 
             //Updates this session and enqueues the given number of simulation ticks.
             void Update(int nLogicTicks);
+            //Enqueues enough simulation ticks to finish the simulator.
+            void Finish();
 
             //Draws the current render, with an overlaid progress bar for the next frame.
             void GuiDrawImage(float scale) const;
@@ -63,11 +67,10 @@ namespace CALevelGen
             TextureRGBA8 pixelsGPU;
             std::unique_ptr<Grid3DSimulator> sim;
 
-            //TODO: Keep thread interop data in a struct behind a read-write lock; don't upload pixels if nothing changed yet
             std::thread workerThread;
             std::atomic<bool> workerThread_KillSignal, workerThread_KillCompleteSignal,
                               workerThread_HasRender;
-            std::atomic<int> workerThread_TicksLeft;
+            std::atomic<int> workerThread_TicksLeft; //-1 means "finish sim"
             std::atomic<float> workerThread_RenderProgress;
 
             void WorkLoop_WorkerThread();
@@ -76,9 +79,16 @@ namespace CALevelGen
         };
 
         //Top-level management of libraries (SDL, OpenGL, Dear ImGUI) using RAII.
+        //Stored as a thread-local singleton for convenience
+        //   (OpenGL and Dear ImGUI are locked to one and the same thread).
+        //The singleton handle is created when you construct your App,
+        //   and removed when you destruct it.
         class App
         {
         public:
+
+            //Gets the app associated with the calling thread, or nullptr if one hasn't been made.
+            static App* GetAppForThisThread();
 
             SDL_Window* window;
             SDL_GLContext glContext;
@@ -98,7 +108,11 @@ namespace CALevelGen
         {
         public:
             App& appContext;
-            CASession caManager;
+
+            std::vector<CASession> caSessions;
+            int nextSessionID = 1;
+
+            std::vector<Grid3DTweaker> caTweakers;
 
             float elapsedSeconds = 0,
                   timeOfLastIteration = -1,
@@ -106,11 +120,10 @@ namespace CALevelGen
                   genIterRate = 5;
             uint32_t seed = 0x4556a046;
 
-
             std::string warningMsg;
 
 
-            State(App& app);
+            State();
             ~State();
 
             //Updates app logic and issues Dear ImGUI commands.

@@ -30,13 +30,18 @@ FetchContent_Declare(pcg
     GIT_REPOSITORY https://github.com/imneme/pcg-cpp.git
     GIT_TAG 428802d1a5634f96bcd0705fab379ff0113bcf13)
 #It seems like Dear ImGUI doesn't have Cmake support either: https://github.com/ocornut/imgui/issues/8896
+#This is the official docking branch, which gets its own tag for every release.
 FetchContent_Declare(dearimgui
     GIT_REPOSITORY https://github.com/ocornut/imgui.git
-    GIT_TAG v1.92.9
+    GIT_TAG v1.92.9-docking
     GIT_SHALLOW ON)
+#ImGui Knobs has no CMake support or tags, so this pins a commit (which fixes support for Dear ImGUI 1.92.8+).
+FetchContent_Declare(imguiknobs
+    GIT_REPOSITORY https://github.com/altschuler/imgui-knobs.git
+    GIT_TAG 6b4b5923129c1e8fa4cd30f8c59439643d44f22f)
 
 #xtl must come before xtensor, which looks for its target.
-FetchContent_MakeAvailable(glm xtl xtensor pcg dearimgui)
+FetchContent_MakeAvailable(glm xtl xtensor pcg dearimgui imguiknobs)
 
 #Emscripten provides SDL2 and OpenGL ES 3 (WebGL 2) itself, through compiler/linker flags.
 #   Native builds get SDL2 and desktop OpenGL (loaded with GLEW) from source instead.
@@ -93,6 +98,12 @@ else()
     target_link_libraries(dearimgui PUBLIC SDL2::SDL2-static)
 endif()
 
+#ImGui Knobs, a Dear ImGUI extension:
+add_library(imguiknobs STATIC ${imguiknobs_SOURCE_DIR}/imgui-knobs.cpp)
+add_library(imguiknobs::imguiknobs ALIAS imguiknobs)
+target_include_directories(imguiknobs SYSTEM PUBLIC ${imguiknobs_SOURCE_DIR})
+target_link_libraries(imguiknobs PUBLIC dearimgui::dearimgui)
+
 
 #Mark the third-party headers as SYSTEM includes.
 #   MSVC then treats them as "external": no compiler warnings from them,
@@ -125,5 +136,6 @@ target_compile_definitions(glm-header-only INTERFACE GLM_ENABLE_EXPERIMENTAL)
 MarkAsSystemHeaders(xtl)
 MarkAsSystemHeaders(xtensor)
 MarkAsSystemHeaders(dearimgui)
+MarkAsSystemHeaders(imguiknobs)
 MarkAsSystemHeaders(SDL2-static)
 MarkAsSystemHeaders(libglew_static)
