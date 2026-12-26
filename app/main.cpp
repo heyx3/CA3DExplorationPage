@@ -61,9 +61,10 @@ int main(int, char*[])
             if (!guiState->Tick(deltaSeconds))
                 break;
         }
+
+        guiState.reset();
+        app.reset();
     #endif
 
-    guiState.reset();
-    app.reset();
     return 0;
 }

@@ -8,6 +8,7 @@
 #include <imgui.h>
 #include <imgui-knobs.h>
 #include <imgui_internal.h>
+#include <ImGuiSugar.hpp>
 #include <SDL.h>
 
 #include "Base64.hpp"
@@ -62,15 +63,16 @@ SingleRule::SingleRule(uint64_t seed)
             Definition[bitI + bitOffset] = (word >> bitI) & 0b1;
     }
 }
-SingleRule::SingleRule(int birthMin, int birthMax, int surviveMin, int surviveMax)
+SingleRule::SingleRule(const std::array<bool, 9>& whenToBirth,
+                       const std::array<bool, 9>& whenToSurvive)
 {
     for (UIndex_t neighborConfig = 0; neighborConfig < NBits; ++neighborConfig)
     {
         auto nLiveNeighbors = std::popcount(static_cast<uint32_t>(neighborConfig) & 0b011111111u);
         bool isSelfAlive = (neighborConfig & 0b100000000) != 0;
 
-        bool selfEndsUpAlive = (isSelfAlive && (nLiveNeighbors >= surviveMin && nLiveNeighbors <= surviveMax)) ||
-                               (!isSelfAlive && (nLiveNeighbors >= birthMin && nLiveNeighbors <= birthMax));
+        bool selfEndsUpAlive = (isSelfAlive && whenToSurvive[nLiveNeighbors]) ||
+                               (!isSelfAlive && whenToBirth[nLiveNeighbors]);
         Definition[neighborConfig] = selfEndsUpAlive;
     }
 }
@@ -534,7 +536,7 @@ void ColorScheme::FullImGuiEditor(std::unique_ptr<ColorScheme>& target,
     //Edit the color scheme's type.
     int currentType = target->GetImGuiTypeID();
     int newType = currentType;
-    ImGui::SetNextItemWidth(100.0f);
+    ImGui::SetNextItemWidth(150.0f);
     *didReallocate = ImGui::Combo("Scheme", &newType, ChildTypeNamesGuiStrings, 1);
     auto& guiRng = ThreadLocalRng();
     if (newType != currentType)
@@ -550,97 +552,235 @@ void ColorScheme::FullImGuiEditor(std::unique_ptr<ColorScheme>& target,
     *didEditExisting = target->DoImGuiEditor();
 }
 
+void SingleRuleTweakerSettings::RunGUI(int layerI, int bankI, int globalBankI)
+{
+    ImGui::PushID(globalBankI);
+
+    IMGUI_with_TabBar("Mode", ImGuiTabBarFlags_DrawSelectedOverline |
+                                ImGuiTabBarFlags_FittingPolicyScroll)
+    {
+        ImGuiTabItemFlags tabItemFlags = ImGuiTabItemFlags_NoReorder;
+
+        IMGUI_with_TabItem("Tweak", nullptr, tabItemFlags)
+        {
+            IMGUI_with_Group
+            {
+                ImGui::TextAligned(0.5f, 50.0f, "%i", bankI + 1);
+
+                IMGUI_with_Group
+                {
+                    ImGui::Dummy({ 0, 20 });
+                    ImGui::Checkbox("~", &InvertBits);
+                }
+                ImGui::SetItemTooltip("Inverts the entire ruleset -- a drastic operation!");
+
+                ImGui::SameLine(0, 10);
+                IMGUI_with_Group
+                {
+                    #define CFI_GUI(name, xOff, yOff) \
+                        ImGui::Checkbox("##" #name, &InfluenceFlips[SingleRule::NeighborBitIdx(xOff, yOff)])
+
+                    CFI_GUI(MinXY, -1, -1);   ImGui::SameLine(0, 5);
+                    CFI_GUI(MidXMinY, 0, -1); ImGui::SameLine(0, 5);
+                    CFI_GUI(MaxXMinY, 1, -1); ImGui::SameLine(0, 5);
+                    ImGui::Text("|");
+
+                    CFI_GUI(MinXMidY, -1, 0); ImGui::SameLine(0, 5);
+                    CFI_GUI(MidXY, 0, 0);     ImGui::SameLine(0, 5);
+                    CFI_GUI(MaxXMidY, 1, 0);  ImGui::SameLine(0, 5);
+                    ImGui::Text("|");
+
+                    CFI_GUI(MinXMaxY, -1, 1); ImGui::SameLine(0, 5);
+                    CFI_GUI(MidXMaxY, 0, 1);  ImGui::SameLine(0, 5);
+                    CFI_GUI(MaxXY, 1, 1);     ImGui::SameLine(0, 5);
+                    ImGui::Text("V");
+
+                    #undef CFI_GUI
+                }
+                ImGui::SetItemTooltip("Reverses the input of particular neighbor cells");
+
+                ImGui::SameLine(0, 10);
+                IMGUI_with_Group
+                {
+                    ImGui::Dummy({ 0, 20 });
+                    auto chosenPerm = std::to_underlying(WholePermutation);
+                    ImGui::SetNextItemWidth(80.0f);
+                    if (ImGui::Combo("##GridPermutation", &chosenPerm, GridPermShortNames.data(), GridPermShortNames.size()))
+                        WholePermutation = static_cast<GridPerm>(chosenPerm);
+                }
+                ImGui::SetItemTooltip("Rotates/reflects the entire ruleset,\nequivalent to rotating/reflecting the grid it operates on");
+
+                ImGui::Dummy({ 20, 0 });
+                ImGui::SameLine();
+                float scramblePercent = ScramblePercentage * 100;
+                if (ImGuiKnobs::Knob("Scramble", &scramblePercent, 0, 100,
+                                        0, "%.1f%%", ImGuiKnobVariant_Dot, 0,
+                                        ImGuiKnobFlags_AlwaysClamp,
+                                        100, -1.0f, -1.0f))
+                {
+                    ScramblePercentage = scramblePercent / 100;
+                }
+                ImGui::SetItemTooltip("Flips some percentage of rule bits. Flipping 100%% is equivalent to toggling '~'");
+                ImGui::SameLine(0, 10);
+                float symmetrizePercent = SymmetrizePercentage * 100;
+                if (ImGuiKnobs::Knob("Symmetrize", &symmetrizePercent, 0, 100,
+                                        0, "%.1f%%", ImGuiKnobVariant_Dot, 0,
+                                        ImGuiKnobFlags_AlwaysClamp,
+                                        100, -1.0f, -1.0f))
+                {
+                    SymmetrizePercentage = symmetrizePercent / 100;
+                }
+                ImGui::SetItemTooltip("Fixes a random fraction of the ruleset to be symmetrical");
+            }
+        }
+
+        IMGUI_with_TabItem("Totalistic", nullptr, tabItemFlags)
+        {
+            UseTotalistic = true;
+            const char* tooltipDead = "When a cell is dead, this table controls rebirth\n"
+                                        "  based on the 0-8 alive neighbors around it.\n"
+                                        "For Game of Life, check 3 and uncheck the rest";
+            const char* tooltipAlive = "When a cell is alive, this table controls survival\n"
+                                            "  based on the 0-8 alive neighbors around it.\n"
+                                            "For Game of Life, check 2 and 3 and uncheck the rest";
+            ImGuiTableFlags tableFlags = ImGuiTableFlags_SizingFixedSame |
+                                           ImGuiTableFlags_NoHostExtendX;
+                
+            IMGUI_with_Group
+            {
+                ImGui::Dummy({ 0, 20 });
+                ImGui::Text("0");
+                ImGui::Checkbox("##D_Checkbox0", &OTWhenDead[0]);
+            }
+            ImGui::SetItemTooltip(tooltipDead);
+
+            ImGui::SameLine();
+
+            IMGUI_with_Table("Dead", 4, tableFlags)
+            {
+                for (int i = 0; i < 4; ++i)
+                {
+                    ImGui::TableNextColumn();
+                    ImGui::Text("%i", i+1);
+                }
+                for (int i = 0; i < 4; ++i)
+                {
+                    ImGui::TableNextColumn();
+                    static const char* options[] = {
+                        "##D_Checkbox1",
+                        "##D_Checkbox2",
+                        "##D_Checkbox3",
+                        "##D_Checkbox4"
+                    };
+                    ImGui::Checkbox(options[i], &OTWhenDead[i + 1]);
+                }
+
+                for (int i = 0; i < 4; ++i)
+                {
+                    ImGui::TableNextColumn();
+                    static const char* options[] = {
+                        "##D_Checkbox5",
+                        "##D_Checkbox6",
+                        "##D_Checkbox7",
+                        "##D_Checkbox8"
+                    };
+                    ImGui::Checkbox(options[i], &OTWhenDead[i + 5]);
+                }
+                for (int i = 0; i < 4; ++i)
+                {
+                    ImGui::TableNextColumn();
+                    ImGui::Text("%i", i + 5);
+                }
+            }
+            ImGui::SetItemTooltip(tooltipDead);
+
+
+            IMGUI_with_Table("Alive", 4, tableFlags)
+            {
+                for (int i = 0; i < 4; ++i)
+                {
+                    ImGui::TableNextColumn();
+                    ImGui::Text("%i", i+1);
+                }
+                for (int i = 0; i < 4; ++i)
+                {
+                    ImGui::TableNextColumn();
+                    static const char* options[] = {
+                        "##A_Checkbox1",
+                        "##A_Checkbox2",
+                        "##A_Checkbox3",
+                        "##A_Checkbox4"
+                    };
+                    ImGui::Checkbox(options[i], &OTWhenAlive[i + 1]);
+                }
+
+                for (int i = 0; i < 4; ++i)
+                {
+                    ImGui::TableNextColumn();
+                    static const char* options[] = {
+                        "##A_Checkbox5",
+                        "##A_Checkbox6",
+                        "##A_Checkbox7",
+                        "##A_Checkbox8"
+                    };
+                    ImGui::Checkbox(options[i], &OTWhenAlive[i + 5]);
+                }
+                for (int i = 0; i < 4; ++i)
+                {
+                    ImGui::TableNextColumn();
+                    ImGui::Text("%i", i + 5);
+                }
+            }
+            ImGui::SetItemTooltip(tooltipAlive);
+
+            ImGui::SameLine();
+
+            IMGUI_with_Group
+            {
+                ImGui::Dummy({ 0, 20 });
+                ImGui::Text("0");
+                ImGui::Checkbox("##A_Checkbox0", &OTWhenAlive[0]);
+            }
+            ImGui::SetItemTooltip(tooltipAlive);
+        }
+        else
+        {
+            UseTotalistic = false;
+        }
+    }
+
+    ImGui::PopID();
+}
 void SingleRuleTweakerSettings::Apply(SingleRule& rule, pcg32& rng) const
 {
-    for (int neighborI = 0; neighborI < 9; ++neighborI)
-        if (InfluenceFlips[neighborI])
-            rule = rule.MakeInfluenceFlip(neighborI);
-    if (InvertBits)
-        rule = rule.MakeInverted();
-    rule = rule.MakePermuted(WholePermutation);
+    if (UseTotalistic)
+    {
+        rule = { OTWhenDead, OTWhenAlive };
+    }
+    else
+    {
+        for (int neighborI = 0; neighborI < 9; ++neighborI)
+            if (InfluenceFlips[neighborI])
+                rule = rule.MakeInfluenceFlip(neighborI);
+        if (InvertBits)
+            rule = rule.MakeInverted();
+        rule = rule.MakePermuted(WholePermutation);
 
-    rule = rule.MakeScrambled(rng(), ScramblePercentage);
-    rule = rule.MakeSymmetrized(rng(), SymmetrizePercentage);
+        rule = rule.MakeScrambled(rng(), ScramblePercentage);
+        rule = rule.MakeSymmetrized(rng(), SymmetrizePercentage);
+    }
 }
 
-void Tweaker::RunEditor()
+void SingleLayerTweakerSettings::RunGUI(int layerI, Generator& outLayers,
+                                        std::span<SingleRule> outRules)
 {
-    auto guiBank = [&](int layerI, int globalBankI, SingleRuleTweakerSettings& settings)
+    ImGui::PushID(layerI);
+
+    IMGUI_with_Group
     {
-        ImGui::PushID(globalBankI);
-
-        ImGui::Checkbox("~", &settings.InvertBits);
-        ImGui::SetItemTooltip("Inverts the entire ruleset -- a drastic operation!");
-
-        ImGui::SameLine(0, 10);
-        ImGui::BeginGroup();
-            #define CFI_GUI(name, xOff, yOff) \
-                ImGui::Checkbox("##" #name, &settings.InfluenceFlips[SingleRule::NeighborBitIdx(xOff, yOff)])
-
-            CFI_GUI(MinXY, -1, -1);   ImGui::SameLine(0, 5);
-            CFI_GUI(MidXMinY, 0, -1); ImGui::SameLine(0, 5);
-            CFI_GUI(MaxXMinY, 1, -1); ImGui::SameLine(0, 5);
-            ImGui::Text("|");
-
-            CFI_GUI(MinXMidY, -1, 0); ImGui::SameLine(0, 5);
-            CFI_GUI(MidXY, 0, 0);     ImGui::SameLine(0, 5);
-            CFI_GUI(MaxXMidY, 1, 0);  ImGui::SameLine(0, 5);
-            ImGui::Text("|");
-
-            CFI_GUI(MinXMaxY, -1, 1); ImGui::SameLine(0, 5);
-            CFI_GUI(MidXMaxY, 0, 1);  ImGui::SameLine(0, 5);
-            CFI_GUI(MaxXY, 1, 1);     ImGui::SameLine(0, 5);
-            ImGui::Text("V");
-
-            #undef CFI_GUI
-        ImGui::EndGroup();
-        ImGui::SetItemTooltip("Reverses the input of particular neighbor cells");
-
-        ImGui::SameLine(0, 10);
-        auto chosenPerm = std::to_underlying(settings.WholePermutation);
-        ImGui::SetNextItemWidth(50.0f);
-        if (ImGui::Combo("##GridPermutation", &chosenPerm, GridPermShortNames.data(), GridPermShortNames.size()))
-            settings.WholePermutation = static_cast<GridPerm>(chosenPerm);
-        ImGui::SetItemTooltip("Rotates/reflects the entire ruleset,\nequivalent to rotating/reflecting the grid it operates on");
-
-        float scramblePercent = settings.ScramblePercentage * 100;
-        if (ImGuiKnobs::Knob("Scramble", &scramblePercent, 0, 100,
-                             0, "%.1f%%", ImGuiKnobVariant_Dot, 0,
-                             ImGuiKnobFlags_AlwaysClamp,
-                             100, -1.0f, -1.0f))
-        {
-            settings.ScramblePercentage = scramblePercent / 100;
-        }
-        ImGui::SetItemTooltip("Flips some percentage of rule bits. Flipping 100%% is equivalent to toggling '~'");
-        ImGui::SameLine(0, 10);
-        float symmetrizePercent = settings.SymmetrizePercentage * 100;
-        if (ImGuiKnobs::Knob("Symmetrize", &symmetrizePercent, 0, 100,
-                             0, "%.1f%%", ImGuiKnobVariant_Dot, 0,
-                             ImGuiKnobFlags_AlwaysClamp,
-                             100, -1.0f, -1.0f))
-        {
-            settings.SymmetrizePercentage = symmetrizePercent / 100;
-        }
-        ImGui::SetItemTooltip("Fixes a random fraction of the ruleset to be symmetrical");
-
-        ImGui::PopID();
-    };
-    auto guiLayer = [&](int layerI, SingleLayerTweakerSettings& settings)
-    {
-        ImGui::PushID(layerI);
-
-        float densityPct = Gen.LayerInitialDensities[layerI] * 100;
-        if (ImGuiKnobs::Knob("Initial Density", &densityPct, 0, 100,
-                             0, "%.1f%%", ImGuiKnobVariant_Dot,
-                             0, ImGuiKnobFlags_AlwaysClamp,
-                             100, -1.0f, -1.0f))
-        {
-            Gen.LayerInitialDensities[layerI] = densityPct / 100;
-        }
-
-        ImGui::SameLine(0, 10);
-        auto& borderSetting = Gen.LayerBorders[layerI];
+        auto& borderSetting = outLayers.LayerBorders[layerI];
         int borderEnum = borderSetting.has_value() ? (*borderSetting ? 2 : 1) : 0;
+        ImGui::Dummy({ 0.0f, 20.0f + (layerI == 0 ? 15 : 0) });
         ImGui::SetNextItemWidth(60.0f);
         if (ImGui::Combo("Border", &borderEnum, "Wrap\0False\0True\0", 3))
         {
@@ -656,36 +796,65 @@ void Tweaker::RunEditor()
 
         if (layerI > 0)
         {
-            auto& upscale = Gen.LayerUpscales[layerI - 1];
-            ImGui::SameLine(0, 10);
+            auto& upscale = outLayers.LayerUpscales[layerI - 1];
             ImGui::SetNextItemWidth(60.0f);
             ImGui::DragInt("Scale", &upscale);
             if (ImGui::IsItemDeactivatedAfterEdit() && upscale == 0)
                 upscale = 2;
-            ImGui::SetItemTooltip("Scale of this layer's resolution compared to its coarser parent.\n"
-                                    "You can use negative values to make this layer *more* coarse than its parent.\n"
-                                    "Strongly recommend using 2 in most cases");
+            ImGui::SetItemTooltip(
+                "Scale of this layer's resolution compared to its coarser parent.\n"
+                  "You can use negative values to make this layer *more* coarse than its parent.\n"
+                  "Strongly recommend using 2 in most cases"
+            );
         }
+    }
 
-        //On a new line, edit each rule bank for this layer.
-        int firstBankI = Gen.GetFirstBankIdx(layerI);
-        for (int bankI = 0; bankI < Gen.GetBankCount(layerI); ++bankI)
+    ImGui::SameLine(0, 20);
+
+    float densityPct = outLayers.LayerInitialDensities[layerI] * 100;
+    if (ImGuiKnobs::Knob("Initial Density", &densityPct, 0, 100,
+                         0, "%.1f%%", ImGuiKnobVariant_Dot,
+                         0, ImGuiKnobFlags_AlwaysClamp,
+                         100, -1.0f, -1.0f))
+    {
+        outLayers.LayerInitialDensities[layerI] = densityPct / 100;
+    }
+
+    //On a new line, edit each rule bank for this layer.
+    ImGui::SeparatorEx(ImGuiSeparatorFlags_Horizontal, 1.0f);
+    int firstBankI = outLayers.GetFirstBankIdx(layerI);
+    for (int bankI = 0; bankI < outLayers.GetBankCount(layerI); ++bankI)
+    {
+        if (bankI > 0)
         {
-            if (bankI > 0)
-            {
-                ImGui::SameLine(0, 5);
-                ImGui::SeparatorEx(ImGuiSeparatorFlags_Vertical, 2.0f);
-                ImGui::SameLine(0, 5);
-            }
-            
-            ImGui::BeginGroup();
-            guiBank(layerI, bankI + firstBankI, settings.Bank[bankI]);
-            ImGui::EndGroup();
+            ImGui::SameLine(0, 15);
+            ImGui::SeparatorEx(ImGuiSeparatorFlags_Vertical, 8.0f);
+            ImGui::SameLine(0, 15);
         }
+        
+        //Nest the bank in its own group/dynamically-sized child window.
+        IMGUI_with_ID(bankI)
+        {
+            IMGUI_with_Child("Bank", ImVec2{ 0, 0 },
+                             ImGuiChildFlags_AutoResizeX | ImGuiChildFlags_AutoResizeY)
+            {
+                Bank[bankI].RunGUI(layerI, bankI, bankI + outLayers.GetFirstBankIdx(layerI));
+            }
+        }
+    }
 
-        ImGui::PopID();
-    };
+    ImGui::PopID();
+}
+void SingleLayerTweakerSettings::Apply(int layerI, Generator& outLayers,
+                                       pcg32& rng,
+                                       std::span<SingleRule> outRules) const
+{
+    for (int bankI = 0; bankI < outRules.size(); ++bankI)
+        Bank[bankI].Apply(outRules[bankI], rng);
+}
 
+void Tweaker::RunEditor()
+{
     //Edit resolution.
     //Let the user know if they're picking one that's too low.
     //Prevent them from picking one that's too high.
@@ -718,11 +887,12 @@ void Tweaker::RunEditor()
         else
             Resolution.y = std::max(1ull, maxCellCount / static_cast<uint64_t>(Resolution.x));
     }
+    ImGui::Dummy({ 0, 15 });
 
     //Add/remove layers.
     assert(Gen.NLayers > 0);
-    ImGui::BeginDisabled(Gen.NLayers >= Generator::MaxNLayers);
-    if (ImGui::Button("Add finer layer"))
+    IMGUI_with_Disabled(Gen.NLayers >= Generator::MaxNLayers)
+        if (ImGui::Button("Add finer layer"))
     {
         //Add the layer to the tweaker settings.
         //If there's a deleted layer in storage, resurrect it.
@@ -745,12 +915,12 @@ void Tweaker::RunEditor()
         Gen.LayerInitialDensities.push_back(0.3f);
         Gen.LayerUpscales.push_back(2);
         for (int bankI = 0; bankI < Gen.GetBankCount(Gen.NLayers - 1); ++bankI)
-            Gen.RuleTree.emplace_back(3, 3, 2, 3);
+            Gen.RuleTree.emplace_back(std::array{ false, false, false, true, false, false, false, false, false },
+                                      std::array{ false, false, true, true, false, false, false, false, false });
     }
-    ImGui::EndDisabled();
     ImGui::SameLine(0, 20);
-    ImGui::BeginDisabled(Gen.NLayers <= 1);
-    if (ImGui::Button("Remove finest layer"))
+    IMGUI_with_Disabled(Gen.NLayers <= 1)
+        if (ImGui::Button("Remove finest layer"))
     {
         //Move the tweaker settings for this layer into the graveyard.
         Settings.DeletedLayers.emplace_back(std::move(Settings.PerLayer.back()));
@@ -764,35 +934,53 @@ void Tweaker::RunEditor()
         Gen.RuleTree.erase(Gen.RuleTree.begin() + Gen.GetFirstBankIdx(Gen.NLayers),
                            Gen.RuleTree.end());
     }
-    ImGui::EndDisabled();
+    ImGui::SeparatorEx(ImGuiSeparatorFlags_Horizontal, 8.0f);
+    ImGui::Dummy({ 0, 15 });
 
     //Edit each layer.
     for (int layerI = 0; layerI < Gen.NLayers; ++layerI)
-        guiLayer(layerI, Settings.PerLayer[layerI]);
+    {
+        if (layerI > 0)
+        {
+            ImGui::Dummy({ 0, 20 });
+            ImGui::SeparatorEx(ImGuiSeparatorFlags_Horizontal, 8.0f);
+            ImGui::Dummy({ 0, 20 });
+        }
+        Settings.PerLayer[layerI].RunGUI(
+            layerI, Gen,
+            std::span{
+                &Gen.RuleTree[Gen.GetFirstBankIdx(layerI)],
+                static_cast<size_t>(Gen.GetBankCount(layerI))
+            }
+        );
+    }
 
+    ImGui::Dummy({ 0, 20 });
+    ImGui::SeparatorEx(ImGuiSeparatorFlags_Horizontal, 8.0f);
+    ImGui::Dummy({ 0, 20 });
     ColorScheme::FullImGuiEditor(Coloring);
 }
 std::unique_ptr<Grid3DSimulator> Tweaker::StartNewRun(uint64_t seed) const
 {
-    //Copy the generator, apply the queued-up tweaks to it, and start the run.
-
-    //The incoming seed is for the run; tweaks should be truly random.
+    //Tweaks should be truly random -- The incoming seed is only for the run.
+    //This way you can re-run a tweak and get new scrambles.
     auto& tweakerRng = ThreadLocalRng();
 
+    //Apply the tweaks to the generator.
     auto newGen = Gen;
     for (int layerI = 0; layerI < Gen.NLayers; ++layerI)
     {
-        int nBanks = newGen.GetBankCount(layerI),
-            firstGlobalBank = newGen.GetFirstBankIdx(layerI);
-        for (int bankI = 0; bankI < nBanks; ++bankI)
-        {
-            auto& rule = newGen.RuleTree[firstGlobalBank + bankI];
-            auto& tweak = Settings.PerLayer[layerI].Bank[bankI];
-            tweak.Apply(rule, tweakerRng);
-        }
+        Settings.PerLayer[layerI].Apply(
+            layerI, newGen, tweakerRng,
+            std::span{
+                &newGen.RuleTree[newGen.GetFirstBankIdx(layerI)],
+                static_cast<size_t>(newGen.GetBankCount(layerI))
+            }
+        );
     }
 
-    //There shouldn't be a problem starting the generator, so if we hit one then display it.
+    //Start running with the tweaked generator.
+    //There shouldn't be a problem starting up, so if we hit one then display it.
     std::string warning;
     auto outSim = std::make_unique<Simulator>(
         newGen, Resolution, seed,

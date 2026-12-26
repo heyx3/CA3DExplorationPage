@@ -7,6 +7,7 @@
 #include <glm/glm.hpp>
 #include <glm/gtx/color_space.hpp>
 #include <imgui.h>
+#include <imgui_internal.h>
 #include <imgui_impl_sdl2.h>
 #include <imgui_impl_opengl3.h>
 
@@ -54,16 +55,19 @@ namespace
 #endif
 
 
-CASession::CASession(int id, const glm::ivec2& viewResolution,
+CASession::CASession(int id, const std::string& guiTitle,
+                     const glm::ivec2& viewResolution,
                      std::unique_ptr<Grid3DSimulator>&& _sim)
-    : pixelsCPU(std::array{ static_cast<size_t>(viewResolution.x), static_cast<size_t>(viewResolution.y) },
+    : pixelsCPU(std::array{ static_cast<size_t>(viewResolution.y), static_cast<size_t>(viewResolution.x) },
                 glm::u8vec4(100, 100, 100, 255)),
       pixelsGPU(viewResolution.x, viewResolution.y, true, pixelsCPU),
       sim(std::move(_sim)),
       ID(id),
+      GuiTitle(guiTitle),
       workerThread_KillSignal(false),
       workerThread_KillCompleteSignal(false),
       workerThread_HasRender(false),
+      workerThread_FinishSim(false),
       workerThread_TicksLeft(0),
       workerThread_RenderProgress(1.0f)
 {
@@ -91,32 +95,45 @@ void CASession::Update(int nLogicTicks)
         workerThread_HasRender = false;
     }
 }
+void CASession::Finish()
+{
+    workerThread_FinishSim = true;
+
+    if (workerThread_HasRender)
+    {
+        UpdateTexture_MainThread();
+        workerThread_HasRender = false;
+    }
+}
 
 void CASession::WorkLoop_WorkerThread()
 {
     //Note that the atomics were already initialized in the constructor.
     while (!workerThread_KillSignal)
     {
-        while (!workerThread_KillSignal && workerThread_TicksLeft == 0)
+        while (!workerThread_KillSignal && !workerThread_FinishSim && workerThread_TicksLeft == 0)
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
 
         //Update the grid.
-        int nUpdatesToRun = workerThread_TicksLeft.exchange(0);
-        bool needsRender = false;
-        if (nUpdatesToRun == -1)
+        bool needsRender = false,
+             isFinishingUp = false;
+        if (workerThread_FinishSim)
         {
             workerThread_RenderProgress = 0;
             needsRender = sim->Finish();
+            isFinishingUp = true;
             workerThread_RenderProgress = UpdateProgressFraction;
         }
         else
         {
+            int nUpdatesToRun = workerThread_TicksLeft.exchange(0);
             workerThread_RenderProgress = 0;
 
             nUpdatesToRun = std::min(nUpdatesToRun, NMaxSimTicksPerIteration);
             for (int i = 0; i < nUpdatesToRun && !workerThread_KillSignal; ++i)
                 needsRender |= sim->Tick();
 
+            isFinishingUp = (nUpdatesToRun > 0) && !needsRender;
             workerThread_RenderProgress = UpdateProgressFraction;
         }
 
@@ -129,6 +146,10 @@ void CASession::WorkLoop_WorkerThread()
             workerThread_HasRender = true;
         }
         workerThread_RenderProgress = 1;
+
+        //If we just finished the sim, stop wasting resources on this thread.
+        if (isFinishingUp)
+            workerThread_KillSignal = true;
     }
 
     assert(!workerThread_KillCompleteSignal);
@@ -189,7 +210,9 @@ App* App::GetAppForThisThread()
 }
 
 App::App(glm::vec3 _clearColor, bool* successFlag)
-    : clearColor(_clearColor)
+    : clearColor(_clearColor),
+      window(nullptr),
+      glContext(nullptr)
 {
     //Update the singleton reference to hold this app.
     App*& threadLocalHandle = GetThreadLocalAppHandle();
@@ -266,13 +289,21 @@ App::App(glm::vec3 _clearColor, bool* successFlag)
 }
 App::~App()
 {
-    ImGui_ImplOpenGL3_Shutdown();
-    ImGui_ImplSDL2_Shutdown();
-    ImGui::DestroyContext();
-
-    SDL_GL_DeleteContext(glContext);
-    SDL_DestroyWindow(window);
-    SDL_Quit();
+    if (ImGui::GetCurrentContext())
+    {
+        ImGui_ImplOpenGL3_Shutdown();
+        ImGui_ImplSDL2_Shutdown();
+        ImGui::DestroyContext();
+    }
+    if (glContext)
+    {
+        SDL_GL_DeleteContext(glContext);
+    }
+    if (window)
+    {
+        SDL_DestroyWindow(window);
+        SDL_Quit();
+    }
 
     //Remove the singleton handle.
     App*& singletonHandle = GetThreadLocalAppHandle();
@@ -317,8 +348,8 @@ State::State()
     assert(GetThreadLocalAppHandle() != nullptr);
 
     caSessions.emplace_back(
-        nextSessionID - 1,
-        glm::ivec2(512, 512),
+        nextSessionID - 1, "Demo Sim",
+        glm::ivec2(256, 256),
         std::make_unique<LayeredMoore::Simulator>(
             LayeredMoore::Generator{ },
             glm::ivec3(16, 16, 16),
@@ -333,9 +364,6 @@ State::~State()
 
 bool State::Tick(float deltaSeconds)
 {
-    appContext.StartFrame();
-    ScopeCleanup _{ [&]() { appContext.EndFrame(); } };
-
     //Process OS/browser events.
     SDL_Event newEvent;
     auto hasEvent = static_cast<bool>(SDL_PollEvent(&newEvent));
@@ -353,42 +381,90 @@ bool State::Tick(float deltaSeconds)
         hasEvent = static_cast<bool>(SDL_PollEvent(&newEvent));
     }
 
-    //Process timing and main-thread logic.
+    //This frame setup must come *after* OS/browser event polling, to avoid input lag.
+    appContext.StartFrame();
+    ScopeCleanup _{ [&]() { appContext.EndFrame(); } };
+
+    //Process timing.
     elapsedSeconds += deltaSeconds;
     int nSimTicks = (elapsedSeconds - timeOfLastIteration) * genIterRate;
     if (nSimTicks > 0)
         timeOfLastIteration += nSimTicks / float(genIterRate);
-    for (size_t sI = 0; sI < caSessions.size(); ++sI)
+
+    //Display CA simulations.
+    for (auto sIter = caSessions.begin(); sIter != caSessions.end(); )
     {
-        caSessions[sI].Update(nSimTicks);
+        sIter->Update(nSimTicks);
         bool stayOpen = true;
         bool currentlyOpen = ImGui::Begin(
-            (std::string("Sim ") + std::to_string(caSessions[sI].ID)).c_str(),
+            sIter->GuiTitle.c_str(),
             &stayOpen,
             ImGuiWindowFlags_AlwaysAutoResize |
-              ImGuiWindowFlags_NoResize |
+              ImGuiWindowFlags_NoCollapse |
               ImGuiWindowFlags_NoSavedSettings
         );
 
-        //TODO: "tweak" button
         if (stayOpen && currentlyOpen)
-            caSessions[sI].GuiDrawImage(0.5f);
+        {
+            sIter->GuiDrawImage(0.5f);
+            if (ImGui::Button("Tweak"))
+            {
+                caTweakers.emplace_back(
+                    sIter->GetSim().StartTweaking(),
+                    nextTweakerID,
+                    std::string("Tweak ") + std::to_string(nextTweakerID) +
+                      " (from Sim " + std::to_string(sIter->ID) + ")"
+                );
+                nextTweakerID += 1;
+            }
+        }
+
+        ImGui::End();
+
+        if (stayOpen)
+            sIter++;
+        else
+            sIter = caSessions.erase(sIter);
+    }
+
+    //Display tweaking instances.
+    for (size_t tI = 0; tI < caTweakers.size(); ++tI)
+    {
+        auto& [tweaker, id, guiTitle] = caTweakers[tI];
+        
+        bool stayOpen = true;
+        bool currentlyOpen = ImGui::Begin(
+            guiTitle.c_str(),
+            &stayOpen,
+            ImGuiWindowFlags_AlwaysAutoResize |
+              ImGuiWindowFlags_NoCollapse |
+              ImGuiWindowFlags_NoSavedSettings
+        );
+
+        if (stayOpen && currentlyOpen)
+        {
+            tweaker->RunEditor();
+            ImGui::SeparatorEx(ImGuiSeparatorFlags_Horizontal, 8.0f);
+            if (ImGui::Button("Generate"))
+            {
+                caSessions.emplace_back(
+                    nextSessionID,
+                    std::string("Sim ") + std::to_string(nextSessionID) +
+                      " (from tweak " + std::to_string(id) + ")",
+                    glm::ivec2{ 256, 256 },
+                    tweaker->StartNewRun(ThreadLocalRng()())
+                );
+                nextSessionID += 1;
+            }
+        }
         if (!stayOpen)
         {
-            caSessions.erase(caSessions.begin() + sI);
-            sI -= 1;
+            caTweakers.erase(caTweakers.begin() + tI);
+            tI -= 1;
         }
 
         ImGui::End();
     }
-
-    //Lay out the GUI.
-    ImGui::Begin("Display"); {
-        auto contentMaxWidth = ImGui::GetWindowContentRegionMax().x -
-                                 ImGui::GetWindowContentRegionMin().x;
-        float imgScale = static_cast<float>(contentMaxWidth) / caManager.GetTexture().Width();
-        caManager.GuiDrawImage(imgScale);
-    } ImGui::End();
 
     return true;
 }

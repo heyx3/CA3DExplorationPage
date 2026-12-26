@@ -99,7 +99,7 @@ namespace CALevelGen
         {
             using namespace glm;
 
-            std::array resolution = { outRenderRgbaU8.shape()[0], outRenderRgbaU8.shape()[1] };
+            std::array resolution = { outRenderRgbaU8.shape()[1], outRenderRgbaU8.shape()[0] };
             std::array gridSize = { gridBits.shape()[0], gridBits.shape()[1], gridBits.shape()[2] };
             glm::ivec3 gridSizeV{ gridSize[0], gridSize[1], gridSize[2] };
             glm::vec3 gridSizeF(gridSizeV);

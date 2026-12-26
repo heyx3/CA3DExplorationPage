@@ -285,11 +285,13 @@ namespace CALevelGen
 
         virtual const xt::xtensor<bool, 3>& GetGridOpacity() const = 0;
 
-        //Returns whether anything actually changed (i.e. whether re-rendering is needed).
+        //Returns whether there was any more simulation to be done
+        //   (i.e. whether it was not already finished).
         virtual bool Tick() = 0;
         //Jumps to the end of the sim (by default, calls Tick() until it returns false).
         //After this, all calls to Tick() should return false.
-        //Returns whether anything actually changed (i.e. whether re-rendering is needed).
+        //Returns whether there was any more simulation to be done
+        //   (i.e. whether it was not already finished).
         virtual bool Finish()
         {
             if (!Tick())

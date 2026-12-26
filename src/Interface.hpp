@@ -5,6 +5,7 @@
 #include "Renderer.hpp"
 #include "CA_LayeredMoore.hpp"
 
+#include <list>
 #include <string>
 #include <iostream>
 #include <thread>
@@ -39,6 +40,8 @@ namespace CALevelGen
 
             //Uniquely identifies this instance, e.g. for ImGui ID's.
             int ID = 0;
+            std::string GuiTitle;
+
             //If simulation (or especially rendering) gets too slow,
             //   the queue of ticks to run can grow larger each frame!
             //This is a hard cap on how many ticks actually run in a single go-around --
@@ -49,16 +52,20 @@ namespace CALevelGen
             Rendering::Viewport RenderView;
             const auto& GetTexture() const { return pixelsGPU; }
 
-            CASession(int id, const glm::ivec2& viewResolution, std::unique_ptr<Grid3DSimulator>&& _sim);
+            CASession(int id, const std::string& guiTitle,
+                      const glm::ivec2& viewResolution, std::unique_ptr<Grid3DSimulator>&& _sim);
             ~CASession();
 
             //Updates this session and enqueues the given number of simulation ticks.
             void Update(int nLogicTicks);
-            //Enqueues enough simulation ticks to finish the simulator.
+            //Enqueues a request to fully complete the simulator
+            //   (infinite looping sims will cut themselves off).
             void Finish();
 
             //Draws the current render, with an overlaid progress bar for the next frame.
             void GuiDrawImage(float scale) const;
+            
+            const auto& GetSim() const { return *sim; }
 
         private:
             xt::xtensor<glm::u8vec4, 2> pixelsCPU;
@@ -69,8 +76,8 @@ namespace CALevelGen
 
             std::thread workerThread;
             std::atomic<bool> workerThread_KillSignal, workerThread_KillCompleteSignal,
-                              workerThread_HasRender;
-            std::atomic<int> workerThread_TicksLeft; //-1 means "finish sim"
+                              workerThread_HasRender, workerThread_FinishSim;
+            std::atomic<int> workerThread_TicksLeft;
             std::atomic<float> workerThread_RenderProgress;
 
             void WorkLoop_WorkerThread();
@@ -109,10 +116,13 @@ namespace CALevelGen
         public:
             App& appContext;
 
-            std::vector<CASession> caSessions;
+            std::list<CASession> caSessions;
             int nextSessionID = 1;
 
-            std::vector<Grid3DTweaker> caTweakers;
+            std::vector<std::tuple<std::unique_ptr<Grid3DTweaker>,
+                                   int, std::string>>
+                caTweakers;
+            int nextTweakerID = 1;
 
             float elapsedSeconds = 0,
                   timeOfLastIteration = -1,

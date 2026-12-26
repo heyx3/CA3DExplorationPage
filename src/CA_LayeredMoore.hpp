@@ -133,8 +133,9 @@ namespace CALevelGen
             SingleRule() : Definition(0x5abcdef10101010ull) { }
             //RNG constructor fills a ruleset from 64 bits of seed.
             SingleRule(uint64_t seed);
-            //Larger-than-Life constructor (for Game of Life pass 3,3,2,3)
-            SingleRule(int birthMin, int birthMax, int surviveMin, int surviveMax);
+            //Larger-than-Life constructor (for Game of Life pass {0,0,0,1,0,0,0,0,0},{0,0,1,1,0,0,0,0,0}).
+            SingleRule(const std::array<bool, 9>& whenToBirth,
+                       const std::array<bool, 9>& whenToSurvive);
             //This constructor appends 64-bit words to make a full 512-bit ruleset.
             //They are provided in bitset order (so r1 has the first bits; r8 has the last).
             //Bits are ordered from lsb to msb (so lsb of r1 is the first bit in the set).
@@ -355,6 +356,12 @@ namespace CALevelGen
 
         struct SingleRuleTweakerSettings
         {
+            //Offer a tab to create brand-new symmetric rules;
+            //   not saved in the Settings because it's not a tweak but a total replacement.
+            using OuterTotalisticToggles_t = std::array<bool, 9>;
+            OuterTotalisticToggles_t OTWhenDead, OTWhenAlive;
+            bool UseTotalistic = false;
+
             bool InvertBits = false;
             GridPerm WholePermutation = GridPerm::None;
             float ScramblePercentage = 0,
@@ -362,6 +369,7 @@ namespace CALevelGen
             std::array<bool, 9> InfluenceFlips = { false, false, false,  false, false, false,  false, false, false };
 
             void Apply(SingleRule& rule, pcg32& rng) const;
+            void RunGUI(int layerI, int bankI, int globalBankI);
         };
         struct SingleLayerTweakerSettings
         {
@@ -374,6 +382,11 @@ namespace CALevelGen
                 for (int i = 0; i < Generator::GetBankCount(layerI); ++i)
                     Bank.emplace_back();
             }
+
+            void Apply(int layerI, Generator& outLayers, pcg32& rng,
+                       std::span<SingleRule> outRules) const;
+            void RunGUI(int layerI, Generator& outLayers,
+                        std::span<SingleRule> outRules);
         };
         //The aspects of rule-tweaking for a whole ruleset, that carry through from one generator to its derivatives.
         struct TweakerSettings
