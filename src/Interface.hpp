@@ -1,10 +1,5 @@
 #pragma once
 
-#include "utils.hpp"
-#include "TextureRGBA8.hpp"
-#include "Renderer.hpp"
-#include "CA_LayeredMoore.hpp"
-
 #include <list>
 #include <string>
 #include <iostream>
@@ -26,6 +21,11 @@
 #include <imgui.h>
 #include <imgui_impl_sdl2.h>
 #include <imgui_impl_opengl3.h>
+
+#include "Utils.hpp"
+#include "Drivers.hpp"
+#include "TextureRGBA8.hpp"
+#include "Renderer.hpp"
 
 
 namespace CALevelGen

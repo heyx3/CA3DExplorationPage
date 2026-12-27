@@ -1,8 +1,5 @@
 #include "Interface.hpp"
 
-#include "utils.hpp"
-#include "Renderer.hpp"
-
 #include <functional>
 #include <glm/glm.hpp>
 #include <glm/gtx/color_space.hpp>
@@ -15,6 +12,9 @@
     #include <emscripten.h>
 #endif
 
+#include "Utils.hpp"
+#include "Renderer.hpp"
+#include "CA_LayeredMoore.hpp"
 using namespace CALevelGen;
 using namespace CALevelGen::Interface;
 

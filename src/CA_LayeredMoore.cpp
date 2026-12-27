@@ -637,12 +637,12 @@ void SingleRuleTweakerSettings::RunGUI(int layerI, int bankI, int globalBankI)
         IMGUI_with_TabItem("Totalistic", nullptr, tabItemFlags)
         {
             UseTotalistic = true;
-            const char* tooltipDead = "When a cell is dead, this table controls rebirth\n"
-                                        "  based on the 0-8 alive neighbors around it.\n"
-                                        "For Game of Life, check 3 and uncheck the rest";
-            const char* tooltipAlive = "When a cell is alive, this table controls survival\n"
-                                            "  based on the 0-8 alive neighbors around it.\n"
-                                            "For Game of Life, check 2 and 3 and uncheck the rest";
+            constexpr const char* tooltipDead = "When a cell is dead, this table controls rebirth\n"
+                                                  "  based on the 0-8 alive neighbors around it.\n"
+                                                  "For Game of Life, check 3 and uncheck the rest";
+            constexpr const char* tooltipAlive = "When a cell is alive, this table controls survival\n"
+                                                   "  based on the 0-8 alive neighbors around it.\n"
+                                                   "For Game of Life, check 2 and 3 and uncheck the rest";
             ImGuiTableFlags tableFlags = ImGuiTableFlags_SizingFixedSame |
                                            ImGuiTableFlags_NoHostExtendX;
                 
