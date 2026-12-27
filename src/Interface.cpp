@@ -111,12 +111,31 @@ void CASession::WorkLoop_WorkerThread()
     //Note that the atomics were already initialized in the constructor.
     while (!workerThread_KillSignal)
     {
-        while (!workerThread_KillSignal && !workerThread_FinishSim && workerThread_TicksLeft == 0)
+        while (!workerThread_KillSignal && !workerThread_FinishSim &&
+                workerThread_TicksLeft == 0 &&
+                workerThread_NewResolution.load() == glm::ivec2{ 0, 0 })
+        {
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
-
-        //Update the grid.
+        }
         bool needsRender = false,
              isFinishingUp = false;
+
+        //Reallocate the render.
+        auto newRes = workerThread_NewResolution.load();
+        if (newRes != glm::ivec2{ 0, 0 })
+        {
+            std::shared_lock<std::shared_mutex> locker(pixelsCPUMutex);
+
+            pixelsCPU = decltype(pixelsCPU){
+                std::array{ static_cast<size_t>(newRes.y), static_cast<size_t>(newRes.x) },
+                glm::u8vec4(150, 50, 150, 255)
+            };
+            needsRender = true;
+
+            workerThread_NewResolution = glm::ivec2{ 0, 0 };
+        }
+
+        //Update the grid.
         if (workerThread_FinishSim)
         {
             workerThread_RenderProgress = 0;
@@ -148,8 +167,9 @@ void CASession::WorkLoop_WorkerThread()
         workerThread_RenderProgress = 1;
 
         //If we just finished the sim, stop wasting resources on this thread.
-        if (isFinishingUp)
-            workerThread_KillSignal = true;
+        //UPDATE: actually we need to stick around in case there's a resolution change request.
+        // if (isFinishingUp)
+        //     workerThread_KillSignal = true;
     }
 
     assert(!workerThread_KillCompleteSignal);
@@ -173,13 +193,21 @@ void CASession::ExecuteRender_AnyThread(bool justClearIt)
 void CASession::UpdateTexture_MainThread()
 {
     std::shared_lock<std::shared_mutex> locker(pixelsCPUMutex);
-    pixelsGPU.Update(pixelsCPU);
+
+    //Reallocate the GPU side if necessary, then upload the pixels.
+    glm::ivec2 resCPU{ static_cast<int>(pixelsCPU.shape()[1]), static_cast<int>(pixelsCPU.shape()[0]) };
+    if (resCPU != pixelsGPU.Size())
+        pixelsGPU = { resCPU.x, resCPU.y, true, pixelsCPU };
+    else
+        pixelsGPU.Update(pixelsCPU);
 }
 
-void CASession::GuiDrawImage(float scale) const
+void CASession::RunGUI()
 {
+    const float TexScale = 1.0f;
+
     auto cursorInitialPos = ImGui::GetCursorPos();
-    pixelsGPU.DrawInImGui(scale);
+    pixelsGPU.DrawInImGui(TexScale);
     auto cursorFinalPos = ImGui::GetCursorPos();
 
     //If rendering is in progress, draw a progress bar overlaid on the image.
@@ -188,15 +216,63 @@ void CASession::GuiDrawImage(float scale) const
     {
         ImGui::SetCursorPos(cursorInitialPos);
 
-        float drawWidth = pixelsGPU.Width() * scale,
-              drawHeight = pixelsGPU.Height() * scale;
+        float drawWidth = pixelsGPU.Width() * TexScale,
+              drawHeight = pixelsGPU.Height() * TexScale;
         ImGui::SetNextItemWidth(drawWidth);
         ImGui::ProgressBar(progress, ImVec2(drawWidth, 0), "Rendering...");
 
-        //Simply setting cursor to its final pos trips an assert, as it sits a bit outside the current window bounds.
+        //Push the cusor to its final postion with a dummy, because
+        //  directly setting the cursor there trips an assert in Dear ImGUI.
         ImGui::SetCursorPos(cursorInitialPos);
         ImGui::Dummy(ImVec2(drawWidth, drawHeight));
     }
+
+    //Offer buttons to re-render at higher resolution.
+    auto upscale = [&](int scale)
+    {
+        //If the worker thread is still processing a previous request,
+        //  silently ignore button input.
+        //Don't actually disable/hide the UI because it'll show up as a very quick flicker.
+        if (workerThread_NewResolution.load() != glm::ivec2{ 0, 0 })
+            return;
+        
+        auto newRes = pixelsGPU.Size();
+        if (scale > 0)
+            newRes *= scale;
+        else if (scale < 0)
+            newRes /= -scale;
+        newRes = glm::max(newRes, glm::ivec2{ 1, 1, });
+
+        workerThread_NewResolution = newRes;
+    };
+    //Upscale buttons:
+    if (ImGui::Button("2x Resolution"))
+        upscale(2);
+    ImGui::SameLine(0, 10);
+    if (ImGui::Button("3x"))
+        upscale(3);
+    ImGui::SameLine(0, 10);
+    if (ImGui::Button("4x"))
+        upscale(4);
+    //
+    ImGui::SameLine(0, 8);
+    ImGui::SeparatorEx(ImGuiSeparatorFlags_Vertical, 8);
+    ImGui::SameLine(0, 8);
+    //Downscale buttons:
+    if (ImGui::Button("/2"))
+        upscale(-2);
+    ImGui::SameLine(0, 10);
+    if (ImGui::Button("/3"))
+        upscale(-3);
+    ImGui::SameLine(0, 10);
+    if (ImGui::Button("/4"))
+        upscale(-4);
+    //
+    ImGui::SameLine(0, 8);
+    ImGui::SeparatorEx(ImGuiSeparatorFlags_Vertical, 8);
+    ImGui::SameLine(0, 8);
+    //Current res display:
+    ImGui::Text("%ix%i", pixelsGPU.Width(), pixelsGPU.Height());
 }
 
 
@@ -406,7 +482,6 @@ bool State::Tick(float deltaSeconds)
 
         if (stayOpen && currentlyOpen)
         {
-            sIter->GuiDrawImage(0.5f);
             if (ImGui::Button("Tweak"))
             {
                 caTweakers.emplace_back(
@@ -417,6 +492,7 @@ bool State::Tick(float deltaSeconds)
                 );
                 nextTweakerID += 1;
             }
+            sIter->RunGUI();
         }
 
         ImGui::End();

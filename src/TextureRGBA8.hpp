@@ -95,6 +95,7 @@ namespace CALevelGen
 
         int Width() const { return width; }
         int Height() const { return height; }
+        glm::ivec2 Size() const { return { width, height }; }
         GLuint GLHandle() const { return handle; }
 
     private:

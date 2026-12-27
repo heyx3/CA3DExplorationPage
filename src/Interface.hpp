@@ -62,8 +62,8 @@ namespace CALevelGen
             //   (infinite looping sims will cut themselves off).
             void Finish();
 
-            //Draws the current render, with an overlaid progress bar for the next frame.
-            void GuiDrawImage(float scale) const;
+            //Draws this session in Dear ImGUI.
+            void RunGUI();
             
             const auto& GetSim() const { return *sim; }
 
@@ -78,6 +78,7 @@ namespace CALevelGen
             std::atomic<bool> workerThread_KillSignal, workerThread_KillCompleteSignal,
                               workerThread_HasRender, workerThread_FinishSim;
             std::atomic<int> workerThread_TicksLeft;
+            std::atomic<glm::ivec2> workerThread_NewResolution = glm::ivec2{ 0, 0 };
             std::atomic<float> workerThread_RenderProgress;
 
             void WorkLoop_WorkerThread();
