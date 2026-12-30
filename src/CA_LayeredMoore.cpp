@@ -9,9 +9,11 @@
 #include <imgui-knobs.h>
 #include <imgui_internal.h>
 #include <ImGuiSugar.hpp>
+#include <ImGuiHelpers.hpp>
 #include <SDL.h>
 
 #include "Base64.hpp"
+#include "Moore2DDatabase/Moore2DDatabase.h"
 
 
 using namespace CALevelGen;
@@ -561,8 +563,107 @@ void SingleRuleTweakerSettings::RunGUI(int layerI, int bankI, int globalBankI)
     {
         ImGuiTabItemFlags tabItemFlags = ImGuiTabItemFlags_NoReorder;
 
+        IMGUI_with_TabItem("Search", nullptr, tabItemFlags)
+        {
+            ImGui::SetItemTooltip("Find a ruleset based on the behavior you want it to have.\n"
+                                    "This is the recommended way to pick a rule!");
+
+            using namespace Moore2DDatabase;
+
+            //Select the rule family.
+                UseDatabase = true;
+                ImGui::Dummy({ 20, 0 });
+                ImGui::SameLine();
+            ImGui::SetNextItemWidth(100.0f);
+            IMGUI_with_Combo("Family", RuleFamilies[DatabaseFamilyIdx].Name)
+            {
+                for (int iF = 0; iF < NRuleFamilies; ++iF)
+                {
+                    bool selected = (iF == DatabaseFamilyIdx);
+                    if (ImGui::Selectable(RuleFamilies[iF].Name, &selected))
+                        DatabaseFamilyIdx = iF;
+
+                    if (selected)
+                        ImGui::SetItemDefaultFocus();
+                    ImGui::SetItemTooltipWrapped("%s", RuleFamilies[iF].Tooltip);
+                }
+            }
+            ImGui::SetItemTooltip("%s\n\n%s -- %s",
+                                  "The general kind of rule to use--\nmore precise parameters can be chosen below.",
+                                  RuleFamilies[DatabaseFamilyIdx].Name,
+                                  RuleFamilies[DatabaseFamilyIdx].Tooltip);
+            ImGui::Dummy({ 0, 10 });
+
+            //Specify ideal values and importances for each parameter.
+            const auto& family = RuleFamilies[DatabaseFamilyIdx];
+            for (size_t paramI = 0; paramI < family.NParameters; ++paramI)
+            {
+                //Make sure an entry exists to be edited.
+                while (DatabaseParamValues.size() <= paramI)
+                {
+                    DatabaseParamValues.push_back(0.5f);
+                    DatabaseParamImportances.push_back(0.0f);
+                }
+
+                //Add separators, and a line break every other param.
+                if (paramI % 2 == 1)
+                {
+                    ImGui::SameLine(0, 10);
+                    ImGui::SeparatorEx(ImGuiSeparatorFlags_Vertical, 1.0f);
+                    ImGui::SameLine(0, 10);
+                }
+                else if (paramI > 0)
+                {
+                    ImGui::SameLine(0, 10);
+                    ImGui::SeparatorEx(ImGuiSeparatorFlags_Vertical, 3.0f);
+                }
+                IMGUI_with_ItemWidth(100)
+                    IMGUI_with_ID(family.Parameters[paramI].Name)
+                    IMGUI_with_Group
+                {
+                    ImGui::TextCentered(family.Parameters[paramI].Name);
+
+                    IMGUI_with_Disabled(DatabaseParamImportances[paramI] <= 0)
+                    {
+                        ImGui::SliderFloat(
+                            "Target    ", &DatabaseParamValues[paramI], 0, 1,
+                            //Parameter values are only accurate to 1/256; 3 decimals is excessive
+                            "%.2f",
+                            ImGuiSliderFlags_AlwaysClamp
+                        );
+                    }
+
+                    ImGui::SliderFloat("Importance", &DatabaseParamImportances[paramI], 0, 1,
+                                       "%.3f", ImGuiSliderFlags_AlwaysClamp);
+                    ImGui::SetItemTooltip("How close the final rule must be to this parameter value.\n"
+                                            "0 means 'doesn't matter at all'");
+                }
+                ImGui::SetItemTooltipWrapped("%s", family.Parameters[paramI].Tooltip);
+            }
+            ImGui::SameLine(0, 10);
+            ImGui::SeparatorEx(ImGuiSeparatorFlags_Vertical, 3.0f);
+
+            //Remove extraneous parameter storage.
+            DatabaseParamValues.erase(DatabaseParamValues.begin() + family.NParameters,
+                                      DatabaseParamValues.end());
+            DatabaseParamImportances.erase(DatabaseParamImportances.begin() + family.NParameters,
+                                           DatabaseParamImportances.end());
+
+            ImGui::Dummy({ 20, 0 });
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(100);
+            ImGui::Checkbox("Also use tweaks", &ApplyTweaksAfterDatabase);
+            ImGui::SetItemTooltip("If true, the 'Tweaks' tab is applied\n  right after finding a rule.");
+        }
+        else
+        {
+            UseDatabase = false;
+        }
+
         IMGUI_with_TabItem("Tweak", nullptr, tabItemFlags)
         {
+            ImGui::SetItemTooltip("Apply some modifications to the original copy of this rule");
+
             IMGUI_with_Group
             {
                 ImGui::TextAligned(0.5f, 50.0f, "%i", bankI + 1);
@@ -636,6 +737,8 @@ void SingleRuleTweakerSettings::RunGUI(int layerI, int bankI, int globalBankI)
 
         IMGUI_with_TabItem("Totalistic", nullptr, tabItemFlags)
         {
+            ImGui::SetItemTooltip("Define a simple symmetric rule, like Game of Life");
+
             UseTotalistic = true;
             constexpr const char* tooltipDead = "When a cell is dead, this table controls rebirth\n"
                                                   "  based on the 0-8 alive neighbors around it.\n"
@@ -747,6 +850,8 @@ void SingleRuleTweakerSettings::RunGUI(int layerI, int bankI, int globalBankI)
         {
             UseTotalistic = false;
         }
+
+        //TODO: Raw entry
     }
 
     ImGui::PopID();
@@ -757,7 +862,20 @@ void SingleRuleTweakerSettings::Apply(SingleRule& rule, pcg32& rng) const
     {
         rule = { OTWhenDead, OTWhenAlive };
     }
-    else
+    else if (UseDatabase)
+    {
+        //TODO: Temperature param
+        int databaseIdx = Moore2DDatabase::FindBestRule(DatabaseFamilyIdx,
+                                                        DatabaseParamValues, DatabaseParamImportances,
+                                                        ThreadLocalRng()(),
+                                                        1,
+                                                        //TODO: Track and display the error amount in the GUI
+                                                        nullptr);
+        auto entry = Moore2DDatabase::GetRuleBank(databaseIdx);
+        rule = { entry.Bits };
+    }
+
+    if (!UseTotalistic && (!UseDatabase || ApplyTweaksAfterDatabase))
     {
         for (int neighborI = 0; neighborI < 9; ++neighborI)
             if (InfluenceFlips[neighborI])

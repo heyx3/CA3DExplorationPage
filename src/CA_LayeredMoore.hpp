@@ -357,12 +357,18 @@ namespace CALevelGen
 
         struct SingleRuleTweakerSettings
         {
-            //Offer a tab to create brand-new symmetric rules;
-            //   not saved in the Settings because it's not a tweak but a total replacement.
+            //Offer a tab to create brand-new symmetric rules.
             using OuterTotalisticToggles_t = std::array<bool, 9>;
             OuterTotalisticToggles_t OTWhenDead, OTWhenAlive;
             bool UseTotalistic = false;
 
+            //Offer a tab to pick from our ruleset database.
+            bool UseDatabase = true;
+            int DatabaseFamilyIdx = 0;
+            std::vector<float> DatabaseParamValues, DatabaseParamImportances;
+            bool ApplyTweaksAfterDatabase = false;
+
+            //Offer a tab to apply tweaks on top of the previous version of this rule.
             bool InvertBits = false;
             GridPerm WholePermutation = GridPerm::None;
             float ScramblePercentage = 0,
