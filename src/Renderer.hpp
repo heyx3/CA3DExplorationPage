@@ -43,7 +43,7 @@ namespace CALevelGen
 
             //Quadratically increases the number of rays cast per-pixel, to get a less-aliased result.
             //Ths has a big effect on both quality and performance!
-            uint32_t AntiAliasing = 0;
+            int AntiAliasing = 0;
 
             //TODO: Height-Fog
 
@@ -53,6 +53,14 @@ namespace CALevelGen
 
             float Gamma = 2.2f;
 
+            //The isometric camera will face the scene from one of the four corners around it.
+            //This describes which corner.
+            glm::bvec2 CamCorner = { false, false }; //TODO: Add Z option too
+            //How much of the render actually contains the grid along the shortest viewport axis
+            //  (the longer axis has even more space).
+            float ZoomOutT = 0.7f;
+
+
             glm::vec3 GetSkyColor(const glm::vec2& screenUV, const glm::vec3& orthoViewDir) const
             {
                 return glm::mix(
@@ -61,16 +69,6 @@ namespace CALevelGen
                     glm::max(orthoViewDir.z, 0.0f)
                 );
             }
-        };
-        struct Viewport
-        {
-            //The isometric camera will face the scene from one of the four corners around it.
-            //This describes which corner.
-            glm::bvec2 CamCorner = { false, false };
-            //How much of the render actually contains the grid along the shortest viewport axis
-            //  (the longer axis has even more space).
-            float ZoomOutT = 0.7f;
-
             Basis3D<float> CalcCamera(const glm::vec3& gridSize) const
             {
                 glm::vec2 horzForward = glm::mix(glm::vec2(1, 1), -glm::vec2(1, 1), CamCorner);
@@ -78,6 +76,20 @@ namespace CALevelGen
                     glm::normalize(gridSize * glm::vec3(horzForward, -1)),
                     glm::vec3(0, 0, 1)
                 };
+            }
+            void RunGUI();
+
+            bool operator==(const Settings& s) const
+            {
+                return DirTowardsSun == s.DirTowardsSun &&
+                       AmbientStrength == s.AmbientStrength &&
+                       DiffuseStrength == s.DiffuseStrength &&
+                       ShadowedStrength == s.ShadowedStrength &&
+                       AntiAliasing == s.AntiAliasing &&
+                       SkyAlpha == s.SkyAlpha &&
+                       Gamma == s.Gamma &&
+                       CamCorner == s.CamCorner &&
+                       ZoomOutT == s.ZoomOutT;
             }
         };
 
@@ -92,7 +104,7 @@ namespace CALevelGen
         //
         //The signature for 'monitorProgress' is (float) -> void, and will be given exactly 1.0f at the end of the loop.
         template<typename TGridBits, typename TGridColorFn, typename TOutputXtensorRgbaU8, typename TProgressFn = NoOp>
-        void TraceGridIsometric(const Viewport& view, const Settings& settings,
+        void TraceGridIsometric(const Settings& settings,
                                 const TGridBits& gridBits, TGridColorFn&& gridColor,
                                 TOutputXtensorRgbaU8& outRenderRgbaU8,
                                 TProgressFn&& monitorProgress = { })
@@ -105,7 +117,7 @@ namespace CALevelGen
             glm::vec3 gridSizeF(gridSizeV);
             float aspectWOverH = static_cast<float>(resolution[0]) / resolution[1];
 
-            auto camBasis = view.CalcCamera(glm::vec3(gridSizeV));
+            auto camBasis = settings.CalcCamera(glm::vec3(gridSizeV));
 
             //Grab the world-space corners of the world to compute boundaries.
             std::array<glm::vec3, 8> worldCorners;
@@ -113,11 +125,11 @@ namespace CALevelGen
                 for (int y : { 0, 1 })
                     for (int z : { 0, 1 })
                         worldCorners[x + (2 * (y + (2 * z)))] = gridSizeF * glm::vec3(x, y, z);
-            auto projectWorldCorners = [&](const glm::vec3& along)
+            auto projectWorldCorners = [&](const glm::vec3& along, const glm::vec3& origin = { 0, 0, 0 })
             {
                 std::array<float, 8> outputs;
                 for (int i = 0; i < outputs.size(); ++i)
-                    outputs[i] = glm::dot(worldCorners[i], along);
+                    outputs[i] = glm::dot(worldCorners[i] - origin, along);
                 return outputs;
             };
             auto transformWorldCorners = [&](const glm::mat4& tr, bool isPos)
@@ -139,10 +151,16 @@ namespace CALevelGen
             //   which is annoying since arguments are naturally written row-major!
 
             //  1. View matrix:
-            auto worldToView = camBasis.GetMatrix4();
+            auto camPos = glm::mix(
+                //Position the camera 1 block behind the grid corner it's facing.
+                glm::vec3{ -1, -1, -1 },
+                glm::vec3(gridSizeV) + 1.0f,
+                glm::bvec3{ settings.CamCorner, true }
+            );
+            auto worldToView = camBasis.GetMatrix4(camPos);
             //  2. Projection matrix (ortho):
-            auto gridPosesAlongCamRight = projectWorldCorners(camBasis.Right),
-                 gridPosesAlongCamUp = projectWorldCorners(camBasis.Up);
+            auto gridPosesAlongCamRight = projectWorldCorners(camBasis.Right, camPos),
+                 gridPosesAlongCamUp = projectWorldCorners(camBasis.Up, camPos);
             glm::vec2 orthoMin{
                 std::ranges::min(gridPosesAlongCamRight),
                 std::ranges::min(gridPosesAlongCamUp)
@@ -153,7 +171,7 @@ namespace CALevelGen
             };
             glm::vec2 orthoSize = orthoMax - orthoMin,
                       orthoCenter = (orthoMin + orthoMax) / 2.0f;
-            orthoSize /= (2 * view.ZoomOutT);
+            orthoSize /= (2 * settings.ZoomOutT);
             if (orthoSize.x / orthoSize.y < aspectWOverH)
                 orthoSize.x = orthoSize.y * aspectWOverH;
             else
@@ -190,23 +208,22 @@ namespace CALevelGen
 
             glm::mat4 worldToPixelAndDepth = normToPixel * viewToNorm * worldToView,
                       pixelAndDepthToWorld = glm::inverse(worldToPixelAndDepth);
-            float rayStartViewDepth = std::ranges::min(projectWorldCorners(-camBasis.Forward));
-            rayStartViewDepth += 1; //Prevent any chance of starting inside the grid
             double aaSampleWeight = 1.0 / ((settings.AntiAliasing + 1) * (settings.AntiAliasing + 1));
             for (uint32_t y = 0; y < resolution[1]; ++y)
                 for (uint32_t x = 0; x < resolution[0]; ++x)
                 {
                     monitorProgress((x + (resolution[0] * y)) / static_cast<float>(resolution[0] * resolution[1]));
 
+                    auto aaPixelsPerAxis = static_cast<uint32_t>(settings.AntiAliasing + 1);
                     glm::dvec4 aaSum(0);
-                    for (uint32_t aaY = 0; aaY < settings.AntiAliasing + 1; ++aaY)
-                        for (uint32_t aaX = 0; aaX < settings.AntiAliasing + 1; ++aaX)
+                    for (uint32_t aaY = 0; aaY < aaPixelsPerAxis; ++aaY)
+                        for (uint32_t aaX = 0; aaX < aaPixelsPerAxis; ++aaX)
                         {
                             //Get ray data.
                             glm::vec2 subPixelOffset = (glm::vec2(aaX, aaY) + 1.0f) /
                                                        glm::vec2(settings.AntiAliasing + 2);
                             glm::vec3 pixelAndDepth(glm::vec2(x, y) + subPixelOffset,
-                                                    rayStartViewDepth);
+                                                    0.0f);
                             glm::vec3 rayOrigin = (pixelAndDepthToWorld * glm::vec4(pixelAndDepth, 1)).xyz(),
                                       rayDir = camBasis.Forward;
 

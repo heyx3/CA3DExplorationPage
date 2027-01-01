@@ -5,11 +5,7 @@
 #include <xtensor/containers/xtensor.hpp>
 #include <xtensor/generators/xbuilder.hpp>
 #include <xtensor/core/xmath.hpp>
-#include <imgui.h>
-#include <imgui-knobs.h>
-#include <imgui_internal.h>
-#include <ImGuiSugar.hpp>
-#include <ImGuiHelpers.hpp>
+#include "ImGuiAll.hpp"
 #include <SDL.h>
 
 #include "Base64.hpp"
@@ -231,8 +227,6 @@ std::variant<SingleRule, std::string> SingleRule::FromString(std::string_view& s
         bitWords[4], bitWords[5], bitWords[6], bitWords[7]
     };
 }
-
-//Temperance House, Feb 19
 
 bool Generator::Validate() const
 {

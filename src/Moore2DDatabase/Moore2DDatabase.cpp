@@ -21,14 +21,14 @@ namespace Moore2DDatabase
 {
     #if MOORE_2D_DATABASE_INTELLISENSE
         const std::uint64_t RuleBankBits[NRuleBanks][8] = { };
-        const std::uint32_t RuleBankParameters[NRuleBanks] = { };
+        const std::uint64_t RuleBankParameters[NRuleBanks] = { };
     #else
         const std::uint64_t RuleBankBits[NRuleBanks][8] = {
             #define CAHRD_BITS
             #include "Moore2DDatabase.inl"
             #undef CAHRD_BITS
         };
-        const std::uint32_t RuleBankParameters[NRuleBanks] = {
+        const std::uint64_t RuleBankParameters[NRuleBanks] = {
             #define CAHRD_PARAMETERS
             #include "Moore2DDatabase.inl"
             #undef CAHRD_PARAMETERS
@@ -116,8 +116,8 @@ namespace Moore2DDatabase
         for (std::uint32_t i = 0; i < family.NParameters; ++i)
         {
             const auto& parameter = family.Parameters[i];
-            std::uint32_t steps = (RuleBankParameters[ruleIdx] >> (8 * i)) & 0xff;
-            output.Parameters[i] = parameter.Min() + ((parameter.Max() - parameter.Min()) * (steps / 254.0f));
+            auto steps = static_cast<std::uint32_t>((RuleBankParameters[ruleIdx] >> (16 * i)) & 0xffff);
+            output.Parameters[i] = parameter.Min() + ((parameter.Max() - parameter.Min()) * (steps / 65534.0f));
         }
 
         return output;

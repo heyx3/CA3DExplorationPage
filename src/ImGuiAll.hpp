@@ -1,12 +1,14 @@
+//NOTE: This is the main file you should include to get access to
+//       this project's available Dear ImGUI code.
+//      NOT including the backends.
+
 #pragma once
 
 #include <glm/glm.hpp>
 #include <imgui.h>
 #include <imgui_internal.h>
 #include <ImGuiSugar.hpp>
-
-//My own ImGUI helper functions.
-
+#include <imgui-knobs.h>
 
 namespace ImGui
 {

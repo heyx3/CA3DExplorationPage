@@ -31,7 +31,7 @@
 //There are also some helpers: tooltips, FindBestRules(), FindBestRule()
 namespace Moore2DDatabase
 {
-    inline constexpr std::uint32_t NRuleBanks = 61996,
+    inline constexpr std::uint32_t NRuleBanks = 59067,
                                    NRuleFamilies = 5,
                                    MaxRuleParameters = 4;
 
@@ -39,23 +39,24 @@ namespace Moore2DDatabase
     namespace CellBounds
     {
         inline constexpr float Loop_Blinking[] = { 0.0f, 0.02f, 0.1f, 0.3f, 0.5f, 0.7f, 0.9f, 1.0f };
-        inline constexpr float Loop_Density[] = { 0.15006511f, 0.2f, 0.3f, 0.45f, 0.6f, 0.8f, 0.8499892f };
-        inline constexpr float Loop_Compactness[] = { -0.22847912f, 0.1f, 0.3f, 0.4f, 0.5f, 0.6f, 0.7f, 0.8f, 0.9237885f };
+        inline constexpr float Loop_Density[] = { 0.15001085f, 0.2f, 0.3f, 0.45f, 0.6f, 0.8f, 0.8499892f };
+        inline constexpr float Loop_Compactness[] = { -0.25417405f, 0.1f, 0.3f, 0.4f, 0.5f, 0.6f, 0.7f, 0.8f, 0.91741675f };
         inline constexpr float Loop_Regrowth[] = { 0.0f, 0.02f, 0.1f, 0.2f, 0.35f, 0.6f, 1.0f };
         inline constexpr float Drift_Heading[] = { 0.0f, 0.05f, 0.95f, 1.0f };
         inline constexpr float Drift_Speed[] = { 0.16666667f, 0.4f, 0.7f, 0.95f, 1.2f, 1.4142135f };
-        inline constexpr float Drift_Density[] = { 0.020001447f, 0.05f, 0.1f, 0.2f, 0.3f, 0.45f, 0.6f, 0.7597204f };
-        inline constexpr float Drift_Compactness[] = { -0.24089032f, 0.1f, 0.3f, 0.4f, 0.5f, 0.6f, 0.7f, 0.8f, 0.9427039f };
+        inline constexpr float Drift_Density[] = { 0.020001447f, 0.05f, 0.1f, 0.2f, 0.3f, 0.45f, 0.6f, 0.760281f };
+        inline constexpr float Drift_Compactness[] = { -0.22693042f, 0.1f, 0.3f, 0.4f, 0.5f, 0.6f, 0.7f, 0.8f, 0.9379585f };
         inline constexpr float Level_Density[] = { 0.0f, 0.02f, 0.1f, 0.2f, 0.3f, 0.4f, 0.5f, 0.6f, 0.7f, 0.8f, 0.9f, 0.98f, 1.0f };
-        inline constexpr float Level_Settling[] = { 0.0016417503f, 0.2f, 0.4f, 0.6f, 0.8f, 0.9f, 0.95f, 0.995f, 1.0f };
-        inline constexpr float Level_Compactness[] = { -0.23112865f, 0.1f, 0.3f, 0.4f, 0.5f, 0.6f, 0.7f, 0.8f, 0.9339259f };
-        inline constexpr float Level_Friendly[] = { 0.0018028846f, 0.05f, 0.15f, 0.3f, 0.45f, 0.6f, 0.75f, 0.9f, 1.0f };
-        inline constexpr float Unstable_Friendly[] = { 0.0072068432f, 0.05f, 0.15f, 0.3f, 0.45f, 0.6f, 0.75f, 0.9f, 0.9989624f };
-        inline constexpr float Unstable_Density[] = { 0.34737656f, 0.35f, 0.4f, 0.45f, 0.5f, 0.55f, 0.6f, 0.65f, 0.7137059f };
-        inline constexpr float Unstable_Compactness[] = { -0.1952188f, 0.1f, 0.3f, 0.4f, 0.5f, 0.6f, 0.7f, 0.8f, 0.89442873f };
-        inline constexpr float Wacky_Settling[] = { 0.00543952f, 0.2f, 0.4f, 0.6f, 0.8f, 0.9f, 0.95f, 0.995f, 1.0f };
+        inline constexpr float Level_Settling[] = { 0.0036609299f, 0.2f, 0.4f, 0.6f, 0.8f, 0.9f, 0.95f, 0.995f, 1.0f };
+        inline constexpr float Level_Compactness[] = { -0.24543348f, 0.1f, 0.3f, 0.4f, 0.5f, 0.6f, 0.7f, 0.8f, 0.94909966f };
+        inline constexpr float Level_Friendly[] = { 0.0009765625f, 0.05f, 0.15f, 0.3f, 0.45f, 0.6f, 0.75f, 0.9f, 1.0f };
+        inline constexpr float Unstable_Friendly[] = { 0.0037137545f, 0.05f, 0.15f, 0.3f, 0.45f, 0.6f, 0.75f, 0.9f, 0.99663365f };
+        inline constexpr float Unstable_Stability[] = { 0.26982555f, 0.6f, 0.68f, 0.75f, 0.8f, 0.85f, 0.97688407f };
+        inline constexpr float Unstable_Vigor[] = { 0.25006366f, 0.6f, 0.75f, 0.9f, 0.96f, 0.985f, 1.0f };
+        inline constexpr float Unstable_Compactness[] = { -0.18231481f, 0.1f, 0.3f, 0.4f, 0.5f, 0.6f, 0.7f, 0.8f, 0.896638f };
+        inline constexpr float Wacky_Settling[] = { 0.027593788f, 0.2f, 0.4f, 0.6f, 0.8f, 0.9f, 0.95f, 0.995f, 1.0f };
         inline constexpr float Wacky_Density[] = { 0.0f, 0.05f, 0.1f, 0.2f, 0.3f, 0.45f, 0.6f, 0.8f, 1.0f };
-        inline constexpr float Wacky_Compactness[] = { -0.21274856f, 0.1f, 0.3f, 0.4f, 0.5f, 0.6f, 0.7f, 0.8f, 0.95331025f };
+        inline constexpr float Wacky_Compactness[] = { -0.19957812f, 0.1f, 0.3f, 0.4f, 0.5f, 0.6f, 0.7f, 0.8f, 0.95331025f };
     }
 
     //One way of classifying rules within a single family, as a scalar.
@@ -97,7 +98,7 @@ namespace Moore2DDatabase
     inline constexpr RuleFamily RuleFamilies[NRuleFamilies] = {
         {
             "loop", "Settles into some mix of static shapes and oscillators (in 3D, pillars and repeated shapes).",
-            0, 15783,
+            0, 17424,
             4, {{
                 { "blinking", "Proportion of cells that are usually left oscillating: 0 is completely frozen, 1 is completely flashing.",
                   CellBounds::Loop_Blinking },
@@ -111,7 +112,7 @@ namespace Moore2DDatabase
         },
         {
             "drift", "Pushes structures across the grid (in 3D, produces a slope/leaning structure).",
-            15783, 10370,
+            17424, 11841,
             4, {{
                 { "heading", "Direction of travel: 0 is along an axis, 1 along a diagonal, and between them is a mixture. Most rules are near 0, 0.5, and 1.",
                   CellBounds::Drift_Heading },
@@ -125,7 +126,7 @@ namespace Moore2DDatabase
         },
         {
             "level", "These rulesets turn most initial states into the same kind of final state, with a near-constant density. Rules of density 0 reliably kill everything; rules of density 1 reliably fill everything.",
-            26153, 21945,
+            29265, 17684,
             4, {{
                 { "density", "Usual share of cells which stay alive once things have settled.",
                   CellBounds::Level_Density },
@@ -133,25 +134,27 @@ namespace Moore2DDatabase
                   CellBounds::Level_Settling },
                 { "compactness", "Size of the objects this rule creates; low values correspond to a noisy/textural output and large ones to a structured output.",
                   CellBounds::Level_Compactness },
-                { "friendly", "How active the rule is when fed lots of new material from its border.",
+                { "friendly", "How active the rule is, and how far that activity reaches, when fed lots of new material from its border.",
                   CellBounds::Level_Friendly }
             }}
         },
         {
-            "unstable", "In a highly-dense state it will swiftly collapse to low density; in a low density state it will usually die out. In a medium-density state it is stable.",
-            48098, 1779,
-            3, {{
+            "unstable", "Collapses almost at once when very dense, and seldom recovers alone, but living material beside it often grows back in. Medium densities usually last; sparse ones may die out, stay sparse or grow.",
+            46949, 4780,
+            4, {{
                 { "friendly", "How active the rule is when fed lots of new material from its border.",
                   CellBounds::Unstable_Friendly },
-                { "density", "The starting density at which this rule is most stable. Much denser or sparser scenes tend to die out.",
-                  CellBounds::Unstable_Density },
+                { "stability", "How dense a scene can be before this rule makes it collapse.",
+                  CellBounds::Unstable_Stability },
+                { "vigor", "How little material this rule needs to get going: near 1 it grows from a few cells, at 0.5 a scene less than half full dies out or is left with scraps.",
+                  CellBounds::Unstable_Vigor },
                 { "compactness", "Size of the objects this rule creates; low values correspond to a noisy/textural output and large ones to a structured output.",
                   CellBounds::Unstable_Compactness }
             }}
         },
         {
             "wacky", "A grab-bag of rules that fit no other family. Who knows what they do!",
-            49877, 12119,
+            51729, 7338,
             3, {{
                 { "settling", "How fully this rule comes to rest, as the share of cells that stay the same each tick in the long run: 1 is completely at rest, 0 is every cell changing on every tick.",
                   CellBounds::Wacky_Settling },
@@ -167,7 +170,7 @@ namespace Moore2DDatabase
     //The packed data for every rule, grouped by family.
     //Use 'GetRuleBank()' to extract data from it.
     MOORE_2D_DATABASE_API extern const std::uint64_t RuleBankBits[NRuleBanks][8];
-    MOORE_2D_DATABASE_API extern const std::uint32_t RuleBankParameters[NRuleBanks];
+    MOORE_2D_DATABASE_API extern const std::uint64_t RuleBankParameters[NRuleBanks];
 
     struct RuleBankData
     {
@@ -181,7 +184,7 @@ namespace Moore2DDatabase
         std::uint32_t FamilyIdx;
 
         //This rule's values for each of the 0-4 parameters in its family.
-        //They were originally unorm8 values, so precision is range/256.
+        //They were originally unorm16 values, so precision is range/65536.
         std::array<float, MaxRuleParameters> Parameters;
     };
 

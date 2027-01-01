@@ -4,6 +4,7 @@
 #include <array>
 #include <utility>
 #include <cassert>
+#include <concepts>
 #include <type_traits>
 #include <random>
 #include <memory>
@@ -13,6 +14,8 @@
 #include <bitset>
 #include <algorithm>
 #include <numeric>
+#include <cmath>
+#include <numbers>
 
 #include <glm/glm.hpp>
 #include <glm/gtc/type_ptr.hpp>
@@ -142,6 +145,19 @@ namespace CALevelGen
         return std::array{ t0, t1 };
     }
 
+    //The shortest signed rotation from one angle to another.
+    //You provide the unit as a range (2pi for radians, 360 for degrees).
+    //Note that both extreme ends of the range could possibly be returned (e.g. -pi and +pi).
+    template<std::floating_point F>
+    F AngleDelta(F from, F to, std::type_identity_t<F> fullTurn)
+    {
+        return std::remainder(to - from, fullTurn);
+    }
+    //The (unsigned) distance from one angle to another.
+    //You provide the unit as a range (2pi for radians, 360 for degrees).
+    template<std::floating_point F>
+    F AngleDistance(F from, F to, std::type_identity_t<F> fullTurn) { return std::abs(AngleDelta(from, to, fullTurn)); }
+
     //Computes and represents a 3D vector basis.
     template<typename F>
         requires std::is_floating_point_v<F>
@@ -155,18 +171,18 @@ namespace CALevelGen
         Basis3D(const V3& forward, const V3& roughUpward)
             : Forward(forward)
         {
-            Right = glm::normalize(glm::cross(Forward, roughUpward));
-            Up = glm::normalize(glm::cross(Right, Forward));
+            Right = glm::normalize(glm::cross(roughUpward, Forward));
+            Up = glm::normalize(glm::cross(Forward, Right));
         }
         
         //Gets a pre-multiplied matrix, mapping world-space coordinates to this basis.
-        auto GetMatrix3() const { return glm::mat<3, 3, F>(GetMatrix4()); }
+        auto GetMatrix3() const { return glm::mat<3, 3, F>(GetMatrix4({ 0, 0, 0 })); }
         //Gets a pre-multiplied matrix, mapping world-space coordinates to this basis.
-        auto GetMatrix4() const {
+        auto GetMatrix4(const glm::vec3& pos) const {
             return glm::transpose(glm::mat<4, 4, F>( // (we want them to be rows, but each row we pass in here becomes a column)
-                glm::vec<4, F>(Right, 0),
-                glm::vec<4, F>(Up, 0),
-                glm::vec<4, F>(Forward, 0),
+                glm::vec<4, F>(Right,   -glm::dot(Right, pos)),
+                glm::vec<4, F>(Up,      -glm::dot(Up, pos)),
+                glm::vec<4, F>(Forward, -glm::dot(Forward, pos)),
                 glm::vec<4, F>(0, 0, 0, 1)
         )); }
     };

@@ -3,8 +3,7 @@
 #include <functional>
 #include <glm/glm.hpp>
 #include <glm/gtx/color_space.hpp>
-#include <imgui.h>
-#include <imgui_internal.h>
+#include "ImGuiAll.hpp"
 #include <imgui_impl_sdl2.h>
 #include <imgui_impl_opengl3.h>
 
@@ -58,148 +57,126 @@ namespace
 CASession::CASession(int id, const std::string& guiTitle,
                      const glm::ivec2& viewResolution,
                      std::unique_ptr<Grid3DSimulator>&& _sim)
-    : pixelsCPU(std::array{ static_cast<size_t>(viewResolution.y), static_cast<size_t>(viewResolution.x) },
-                glm::u8vec4(100, 100, 100, 255)),
-      pixelsGPU(viewResolution.x, viewResolution.y, true, pixelsCPU),
+    : texture(viewResolution.x, viewResolution.y, true,
+              xt::xtensor<glm::u8vec4, 2>(std::array<size_t, 2>{ static_cast<size_t>(viewResolution.y), static_cast<size_t>(viewResolution.x) },
+                                          glm::u8vec4(0, 0, 0, 255))),
       sim(std::move(_sim)),
-      ID(id),
-      GuiTitle(guiTitle),
-      workerThread_KillSignal(false),
-      workerThread_KillCompleteSignal(false),
-      workerThread_HasRender(false),
-      workerThread_FinishSim(false),
-      workerThread_TicksLeft(0),
-      workerThread_RenderProgress(1.0f)
+      ID(id),  GuiTitle(guiTitle)
 {
-    ExecuteRender_AnyThread(true);
-    UpdateTexture_MainThread();
-    workerThread = std::thread([this]() { WorkLoop_WorkerThread(); });
+    threadMessages.RenderRes = viewResolution;
+    thread = std::thread{ [this]() { WorkLoop_WorkerThread(); } };
 }
 CASession::~CASession()
 {
-    workerThread_KillSignal = true;
-    workerThread_TicksLeft = 0;
-    workerThread.join();
+    //We have to set the kill signal inside a lock, otherwise there is a race condition
+    //   right in-between our 'enable kill signal' and 'notify wakeup'.
+    {
+        std::unique_lock lock(threadMutex);
+        threadMessages.KillSignal = true;
+        threadWorkerWakeup.notify_one();
+    }
+
+    thread.join();
 }
 
 void CASession::Update(int nLogicTicks)
 {
-    //Send sim ticks.
-    if (nLogicTicks > 0)
-        workerThread_TicksLeft += nLogicTicks;
+    std::unique_lock lock(threadMutex);
+    
+    threadMessages.RequestSimTicks += nLogicTicks;
 
-    //Pull texture updates.
-    if (workerThread_HasRender)
+    if (RenderSettings != threadMessages.RenderSettings)
     {
-        UpdateTexture_MainThread();
-        workerThread_HasRender = false;
+        threadMessages.RenderSettings = RenderSettings;
+        threadMessages.RequestRerender = true;
     }
+
+    if (threadMessages.HasNewFrame)
+    {
+        const auto& render = threadMessages.FinishedRender;
+
+        //Reallocate the GPU side if necessary, then upload the pixels.
+        glm::ivec2 resCPU{ static_cast<int>(render.shape()[1]), static_cast<int>(render.shape()[0]) };
+        if (resCPU != texture.Size())
+            texture = { resCPU.x, resCPU.y, true, render };
+        else
+            texture.Update(render);
+
+        threadMessages.HasNewFrame = false;
+    }
+
+    lock.unlock();
+    threadWorkerWakeup.notify_one();
 }
 void CASession::Finish()
 {
-    workerThread_FinishSim = true;
+    std::unique_lock lock(threadMutex);
+    threadMessages.RequestSimFinish = true;
 
-    if (workerThread_HasRender)
-    {
-        UpdateTexture_MainThread();
-        workerThread_HasRender = false;
-    }
+    lock.unlock();
+    threadWorkerWakeup.notify_one();
 }
 
 void CASession::WorkLoop_WorkerThread()
 {
-    //Note that the atomics were already initialized in the constructor.
-    while (!workerThread_KillSignal)
+    xt::xtensor<glm::u8vec4, 2> backBuffer;
+    while (true)
     {
-        while (!workerThread_KillSignal && !workerThread_FinishSim &&
-                workerThread_TicksLeft == 0 &&
-                workerThread_NewResolution.load() == glm::ivec2{ 0, 0 })
-        {
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        }
-        bool needsRender = false,
-             isFinishingUp = false;
+        std::unique_lock lock(threadMutex);
 
-        //Reallocate the render.
-        auto newRes = workerThread_NewResolution.load();
-        if (newRes != glm::ivec2{ 0, 0 })
-        {
-            std::shared_lock<std::shared_mutex> locker(pixelsCPUMutex);
+        //Wait for something to do.
+        threadWorkerWakeup.wait(lock, [&] {
+            return threadMessages.KillSignal || threadMessages.RequestRerender ||
+                   threadMessages.RequestSimTicks > 0 || threadMessages.RequestSimFinish;
+        });
+        if (threadMessages.KillSignal)
+            break;
 
-            pixelsCPU = decltype(pixelsCPU){
-                std::array{ static_cast<size_t>(newRes.y), static_cast<size_t>(newRes.x) },
+        //Consume the request/job data, then release the lock on that data.
+        auto jobRes = threadMessages.RenderRes;
+        auto jobSettings = threadMessages.RenderSettings;
+        bool needsRender = std::exchange(threadMessages.RequestRerender, false),
+             needsSimFinish = std::exchange(threadMessages.RequestSimFinish, false);
+        int neededTicks = std::min(std::exchange(threadMessages.RequestSimTicks, 0),
+                                   NMaxSimTicksPerIteration);
+        lock.unlock();
+
+        //Run the job:
+        // 1) Reallocate the view if necessary.
+        if (jobRes != glm::ivec2{ backBuffer.shape()[1], backBuffer.shape()[0] })
+        {
+            backBuffer = decltype(backBuffer){
+                std::array{ static_cast<size_t>(jobRes.y), static_cast<size_t>(jobRes.x) },
                 glm::u8vec4(150, 50, 150, 255)
             };
-            needsRender = true;
-
-            workerThread_NewResolution = glm::ivec2{ 0, 0 };
         }
-
-        //Update the grid.
-        if (workerThread_FinishSim)
-        {
-            workerThread_RenderProgress = 0;
+        // 2) Simulate and/or finish the CA.
+        threadRenderProgress = 0;
+        if (needsSimFinish)
             needsRender = sim->Finish();
-            isFinishingUp = true;
-            workerThread_RenderProgress = UpdateProgressFraction;
+        else
+            for (int i = 0; i < neededTicks && !threadMessages.KillSignal; ++i)
+                needsRender |= sim->Tick();
+        threadRenderProgress = UpdateProgressFraction;
+        //  3) Re-render the scene.
+        if (needsRender)
+        {
+            TraceGridIsometric(
+                jobSettings, sim->GetGridOpacity(),
+                std::bind_front(&Grid3DSimulator::GetColorOfOpaqueCell, sim.get()),
+                backBuffer,
+                [&](float p) { threadRenderProgress = glm::mix(UpdateProgressFraction, 1.0f, p); }
+            );
+
+            lock.lock();
+            std::swap(threadMessages.FinishedRender, backBuffer);
+            threadMessages.HasNewFrame = true;
         }
         else
         {
-            int nUpdatesToRun = workerThread_TicksLeft.exchange(0);
-            workerThread_RenderProgress = 0;
-
-            nUpdatesToRun = std::min(nUpdatesToRun, NMaxSimTicksPerIteration);
-            for (int i = 0; i < nUpdatesToRun && !workerThread_KillSignal; ++i)
-                needsRender |= sim->Tick();
-
-            isFinishingUp = (nUpdatesToRun > 0) && !needsRender;
-            workerThread_RenderProgress = UpdateProgressFraction;
+            threadRenderProgress = 1;
         }
-
-        //Render the grid, but wait until the previous render has been taken.
-        while (!workerThread_KillSignal && workerThread_HasRender)
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        if (!workerThread_KillSignal && needsRender)
-        {
-            ExecuteRender_AnyThread();
-            workerThread_HasRender = true;
-        }
-        workerThread_RenderProgress = 1;
-
-        //If we just finished the sim, stop wasting resources on this thread.
-        //UPDATE: actually we need to stick around in case there's a resolution change request.
-        // if (isFinishingUp)
-        //     workerThread_KillSignal = true;
     }
-
-    assert(!workerThread_KillCompleteSignal);
-    workerThread_KillCompleteSignal = true;
-}
-void CASession::ExecuteRender_AnyThread(bool justClearIt)
-{
-    std::unique_lock<std::shared_mutex> locker(pixelsCPUMutex);
-
-    if (justClearIt)
-    {
-        pixelsCPU.fill(glm::u8vec4(128, 160, 120, 128));
-        return;
-    }
-    
-    TraceGridIsometric(RenderView, RenderSettings, sim->GetGridOpacity(),
-                       std::bind_front(&Grid3DSimulator::GetColorOfOpaqueCell, sim.get()),
-                       pixelsCPU,
-                       [&](float p) { workerThread_RenderProgress = glm::mix(UpdateProgressFraction, 1.0f, p); });
-}
-void CASession::UpdateTexture_MainThread()
-{
-    std::shared_lock<std::shared_mutex> locker(pixelsCPUMutex);
-
-    //Reallocate the GPU side if necessary, then upload the pixels.
-    glm::ivec2 resCPU{ static_cast<int>(pixelsCPU.shape()[1]), static_cast<int>(pixelsCPU.shape()[0]) };
-    if (resCPU != pixelsGPU.Size())
-        pixelsGPU = { resCPU.x, resCPU.y, true, pixelsCPU };
-    else
-        pixelsGPU.Update(pixelsCPU);
 }
 
 void CASession::RunGUI()
@@ -207,17 +184,17 @@ void CASession::RunGUI()
     const float TexScale = 1.0f;
 
     auto cursorInitialPos = ImGui::GetCursorPos();
-    pixelsGPU.DrawInImGui(TexScale);
+    texture.DrawInImGui(TexScale);
     auto cursorFinalPos = ImGui::GetCursorPos();
 
     //If rendering is in progress, draw a progress bar overlaid on the image.
-    float progress = workerThread_RenderProgress;
+    float progress = threadRenderProgress;
     if (progress < 1.0f) //Intentional exact comparison
     {
         ImGui::SetCursorPos(cursorInitialPos);
 
-        float drawWidth = pixelsGPU.Width() * TexScale,
-              drawHeight = pixelsGPU.Height() * TexScale;
+        float drawWidth = texture.Width() * TexScale,
+              drawHeight = texture.Height() * TexScale;
         ImGui::SetNextItemWidth(drawWidth);
         ImGui::ProgressBar(progress, ImVec2(drawWidth, 0), "Rendering...");
 
@@ -230,20 +207,20 @@ void CASession::RunGUI()
     //Offer buttons to re-render at higher resolution.
     auto upscale = [&](int scale)
     {
-        //If the worker thread is still processing a previous request,
-        //  silently ignore button input.
-        //Don't actually disable/hide the UI because it'll show up as a very quick flicker.
-        if (workerThread_NewResolution.load() != glm::ivec2{ 0, 0 })
-            return;
-        
-        auto newRes = pixelsGPU.Size();
+        std::unique_lock lock(threadMutex);
+
+        auto newRes = threadMessages.RenderRes;
         if (scale > 0)
             newRes *= scale;
         else if (scale < 0)
             newRes /= -scale;
         newRes = glm::max(newRes, glm::ivec2{ 1, 1, });
 
-        workerThread_NewResolution = newRes;
+        threadMessages.RenderRes = newRes;
+        threadMessages.RequestRerender = true;
+
+        lock.unlock();
+        threadWorkerWakeup.notify_one();
     };
     //Upscale buttons:
     if (ImGui::Button("2x Resolution"))
@@ -272,7 +249,13 @@ void CASession::RunGUI()
     ImGui::SeparatorEx(ImGuiSeparatorFlags_Vertical, 8);
     ImGui::SameLine(0, 8);
     //Current res display:
-    ImGui::Text("%ix%i", pixelsGPU.Width(), pixelsGPU.Height());
+    ImGui::Text("%ix%i", texture.Width(), texture.Height());
+
+    ImGui::Dummy({ 0, 20 });
+
+    //Edit the render settings.
+    //Changes are automatically detected by Update() and lead to a redraw.
+    RenderSettings.RunGUI();
 }
 
 

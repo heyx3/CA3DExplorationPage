@@ -5,7 +5,7 @@
 #include <iostream>
 #include <thread>
 #include <mutex>
-#include <shared_mutex>
+#include <condition_variable>
 #include <chrono>
 #include <atomic>
 
@@ -17,10 +17,6 @@
     #include <GL/glew.h>
 #endif
 #include <SDL.h>
-
-#include <imgui.h>
-#include <imgui_impl_sdl2.h>
-#include <imgui_impl_opengl3.h>
 
 #include "Utils.hpp"
 #include "Drivers.hpp"
@@ -49,8 +45,7 @@ namespace CALevelGen
             int NMaxSimTicksPerIteration = 50;
 
             Rendering::Settings RenderSettings;
-            Rendering::Viewport RenderView;
-            const auto& GetTexture() const { return pixelsGPU; }
+            const auto& GetTexture() const { return texture; }
 
             CASession(int id, const std::string& guiTitle,
                       const glm::ivec2& viewResolution, std::unique_ptr<Grid3DSimulator>&& _sim);
@@ -68,22 +63,34 @@ namespace CALevelGen
             const auto& GetSim() const { return *sim; }
 
         private:
-            xt::xtensor<glm::u8vec4, 2> pixelsCPU;
-            std::shared_mutex pixelsCPUMutex;
-
-            TextureRGBA8 pixelsGPU;
+            TextureRGBA8 texture;
             std::unique_ptr<Grid3DSimulator> sim;
 
-            std::thread workerThread;
-            std::atomic<bool> workerThread_KillSignal, workerThread_KillCompleteSignal,
-                              workerThread_HasRender, workerThread_FinishSim;
-            std::atomic<int> workerThread_TicksLeft;
-            std::atomic<glm::ivec2> workerThread_NewResolution = glm::ivec2{ 0, 0 };
-            std::atomic<float> workerThread_RenderProgress;
+            //Data that goes between worker thread and main thread, requiring a mutex around it.
+            struct ThreadMessaging
+            {
+                glm::ivec2 RenderRes = { 1, 1 };
+                Rendering::Settings RenderSettings;
+
+                bool RequestRerender = false,
+                     RequestSimFinish = false;
+                int RequestSimTicks = 0;
+
+                xt::xtensor<glm::u8vec4, 2> FinishedRender;
+                bool HasNewFrame = false;
+
+                //The kill signal is an odd duck: it is read without locking,
+                //  but must be written to with 'lock->setSignalToTrue->notify'
+                //  because there are bits of the worker thread that look like 'lock->quitIfSignaled->waitForNotify'.
+                std::atomic<bool> KillSignal = false;
+            };
+            ThreadMessaging threadMessages;
+            std::atomic<float> threadRenderProgress = 1.0f;
+            std::mutex threadMutex;
+            std::condition_variable threadWorkerWakeup;
+            std::thread thread;
 
             void WorkLoop_WorkerThread();
-            void ExecuteRender_AnyThread(bool justClearIt = false);
-            void UpdateTexture_MainThread();
         };
 
         //Top-level management of libraries (SDL, OpenGL, Dear ImGUI) using RAII.
